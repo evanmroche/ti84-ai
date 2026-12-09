@@ -64,7 +64,7 @@ int previousTopLine = 0;
 int previousTotalResponseLines = 0;
 String previousResponseLines[kMaxResponseLines];
 bool previousResponseAvailable = false;
-String previousConversationResponseId = "";
+String previousConversationState = "";
 String queuedResponse = "";
 bool responseReady = false;
 
@@ -128,7 +128,7 @@ void saveCurrentResponseAsPrevious() {
     for (int i = 0; i < kMaxResponseLines; i++) {
         previousResponseLines[i] = responseLines[i];
     }
-    previousConversationResponseId = OpenAI::conversationResponseId();
+    previousConversationState = OpenAI::conversationState();
     previousResponseAvailable = previousTotalResponseLines > 0;
 }
 
@@ -417,9 +417,9 @@ void restorePreviousResponse() {
     std::swap(totalResponseLines, previousTotalResponseLines);
     swapDisplayLineArrays(responseLines, previousResponseLines);
 
-    const String currentConversationResponseId = OpenAI::conversationResponseId();
-    OpenAI::setConversationResponseId(previousConversationResponseId);
-    previousConversationResponseId = currentConversationResponseId;
+    const String currentConversationState = OpenAI::conversationState();
+    OpenAI::setConversationState(previousConversationState);
+    previousConversationState = currentConversationState;
     previousResponseAvailable = previousTotalResponseLines > 0;
 
     queueCurrentWindow();

@@ -23,19 +23,19 @@
 #define CAM_PROFILE_HIGH      2
 #define CAM_PROFILE_DEFAULT   CAM_PROFILE_BALANCED
 
-// OpenAI
-#define OPENAI_HOST   "api.openai.com"
-#define OPENAI_PATH   "/v1/responses"
-#define OPENAI_MODEL  "gpt-6.2-sol"
+// OpenRouter (OpenAI-compatible chat completions API)
+#define OPENAI_HOST   "openrouter.ai"
+#define OPENAI_PATH   "/api/v1/chat/completions"
+#define DEFAULT_MODEL "deepseek/deepseek-v4.1-flash-1017"
 #define OPENAI_REASONING_EFFORT  "low"
 
 // WiFi AP portals
 // Keep these TI-friendly so the calculator can display them cleanly.
-#define AP_SSID        "TI84AI"
+#define AP_SSID        "S9 Hotspot"
 #define AP_PASS        "12345678"
 #define AP_IP          IPAddress(192, 168, 4, 1)
 
-#define DEBUG_AP_SSID  "TI84CAM"
+#define DEBUG_AP_SSID  "iPhone 15 Pro Max"
 #define DEBUG_AP_PASS  "12345678"
 #define DEBUG_AP_IP    IPAddress(192, 168, 8, 1)
 
@@ -44,6 +44,7 @@
 #define NVS_KEY_SSID   "wifi_ssid"
 #define NVS_KEY_PASS   "wifi_pass"
 #define NVS_KEY_APIKEY "api_key"
+#define NVS_KEY_MODEL  "model"
 #define NVS_KEY_DEBUGAP "debug_ap"
 #define NVS_KEY_CAMPROF "cam_prof"
 #define NVS_KEY_EAP_IDENTITY "eap_id"

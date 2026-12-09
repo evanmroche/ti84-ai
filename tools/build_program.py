@@ -529,7 +529,7 @@ Goto U
 Lbl G
 ClrHome
 Output(1,1,"CONNECT PHONE TO")
-Output(2,1,"WIFI: TI84AI")
+Output(2,1,"WIFI: S9 HOTSPOT")
 Output(3,1,"PASS: 12345678")
 Output(4,1,"                ")
 Output(5,1,"OPEN BROWSER:")

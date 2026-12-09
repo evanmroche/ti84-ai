@@ -129,7 +129,7 @@ Once the ESP32 is flashed, set up the calculator:
 
 2. Run `prgmTIAI`.
 3. Go to **SETTINGS > CONFIGURE**. The calculator will display an AP name.
-4. On your phone or computer, connect to the **TI84AI** network (password: `12345678`).
+4. On your phone or computer, connect to the **S9 Hotspot** network (password: `12345678`).
 5. Open a browser and go to **http://192.168.4.1**. The page does not open automatically. If your phone shows "no internet", stay connected to the network. Enter these items:
    - WiFi network name (SSID) and password
    - OpenAI API key
@@ -142,7 +142,7 @@ When finished, pop out a battery to completely kill power to the ESP32. Use NiMH
 
 ## Camera Debug Hotspot
 
-When enabled and connected to WiFi, the ESP32 also starts a secondary AP called **TI84CAM** (password: `12345678`). Connect to it and visit `http://192.168.8.1:81/` to see a live camera preview. The debug AP can be toggled on or off from the config portal.
+When enabled and connected to WiFi, the ESP32 also starts a secondary AP called **iPhone 15 Pro Max** (password: `12345678`). Connect to it and visit `http://192.168.8.1:81/` to see a live camera preview. The debug AP can be toggled on or off from the config portal.
 
 ## Updating the Embedded TI-BASIC Program
 

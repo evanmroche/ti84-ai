@@ -9,6 +9,7 @@ namespace WebUi {
 struct PortalState {
     String savedSSID;
     String savedEapIdentity;
+    String savedModel;
     bool hasApiKey = false;
     bool debugApEnabled = DEFAULT_DEBUG_AP_ENABLED;
     uint8_t cameraProfile = CAM_PROFILE_DEFAULT;
@@ -67,7 +68,7 @@ String selectedAttr(uint8_t current, uint8_t expected) {
 
 String renderConfigHtml(const PortalState &state) {
     String html;
-    html.reserve(2800);
+    html.reserve(3400);
     html += R"rawliteral(
 <!DOCTYPE html>
 <html>
@@ -96,10 +97,13 @@ button:hover{background:#00b894}
 <div>Saved API key: )rawliteral";
     html += state.hasApiKey ? "present" : "missing";
     html += R"rawliteral(</div>
+<div>Model: )rawliteral";
+    html += state.savedModel.length() > 0 ? htmlEscape(state.savedModel) : "(default)";
+    html += R"rawliteral(</div>
 <div>EAP Identity: )rawliteral";
     html += state.savedEapIdentity.length() > 0 ? htmlEscape(state.savedEapIdentity) : "(none - standard WiFi)";
     html += R"rawliteral(</div>
-<div>TI84CAM hotspot: )rawliteral";
+<div>iPhone 15 Pro Max hotspot: )rawliteral";
     html += state.debugApEnabled ? "enabled" : "disabled";
     html += R"rawliteral(</div>
 <div>Camera preset: )rawliteral";
@@ -122,18 +126,23 @@ button:hover{background:#00b894}
     html += htmlEscape(state.savedEapIdentity);
     html += R"rawliteral(">
 <div class="info">For eduroam / WPA2-Enterprise. Set SSID to "eduroam", enter your school identity here, and your password above. Leave blank for normal WiFi.</div>
-<label>OpenAI API Key</label>
+<label>OpenRouter API Key</label>
 <input name="apikey" placeholder="Leave blank to keep current key">
 <div class="info">Current key is )rawliteral";
     html += state.hasApiKey ? "saved." : "not saved yet.";
-    html += R"rawliteral( Get yours at platform.openai.com/api-keys</div>
+    html += R"rawliteral( Get yours at openrouter.ai/settings/keys</div>
+<label>Model</label>
+<input name="model" placeholder="google/gemini-2.5-flash" value=")rawliteral";
+    html += htmlEscape(state.savedModel);
+    html += R"rawliteral(">
+<div class="info">Any OpenRouter model ID. Browse models at openrouter.ai/models</div>
 <div class="toggle">
 <input id="debugap" name="debugap" type="checkbox")rawliteral";
     html += checkedAttr(state.debugApEnabled);
     html += R"rawliteral(>
-<label for="debugap" style="margin:0">Enable TI84CAM hotspot</label>
+<label for="debugap" style="margin:0">Enable iPhone 15 Pro Max hotspot</label>
 </div>
-<div class="info">When enabled, the camera debug page is also exposed over the TI84CAM WiFi hotspot after CONNECT.</div>
+<div class="info">When enabled, the camera debug page is also exposed over the iPhone 15 Pro Max WiFi hotspot after CONNECT.</div>
 <div class="toggle">
 <input id="photo_recap" name="photo_recap" type="checkbox")rawliteral";
     html += checkedAttr(state.photoRecapEnabled);
@@ -209,7 +218,7 @@ code{color:#93c5fd}
 <img id="live" src="/capture.jpg?ts=0" alt="Live camera preview">
 </div>
 <div class="card">
-<p><strong>Last image sent to OpenAI</strong>: <code>/last.jpg</code></p>
+<p><strong>Last image sent to the model</strong>: <code>/last.jpg</code></p>
 <img id="last" src="/last.jpg?ts=0" alt="Last image sent to OpenAI">
 </div>
 <script>

@@ -17,6 +17,7 @@ static Preferences prefs;
 static String savedSSID;
 static String savedPass;
 static String savedAPIKey;
+static String savedModel;
 static String savedEapIdentity;
 static bool savedDebugApEnabled = DEFAULT_DEBUG_AP_ENABLED;
 static uint8_t savedCameraProfile = CAM_PROFILE_DEFAULT;
@@ -41,6 +42,7 @@ void startDebugAccessPoint();
 void cacheSettings(const String &ssid,
                    const String &pass,
                    const String &apiKey,
+                   const String &model,
                    const String &eapIdentity,
                    bool debugApEnabled,
                    uint8_t cameraProfile,
@@ -48,6 +50,7 @@ void cacheSettings(const String &ssid,
     savedSSID = ssid;
     savedPass = pass;
     savedAPIKey = apiKey;
+    savedModel = model;
     savedEapIdentity = eapIdentity;
     savedDebugApEnabled = debugApEnabled;
     savedCameraProfile = normalizeCameraProfileValue(cameraProfile);
@@ -68,6 +71,7 @@ void loadCredentials() {
     cacheSettings(prefs.getString(NVS_KEY_SSID, ""),
                   prefs.getString(NVS_KEY_PASS, ""),
                   prefs.getString(NVS_KEY_APIKEY, ""),
+                  prefs.getString(NVS_KEY_MODEL, DEFAULT_MODEL),
                   prefs.getString(NVS_KEY_EAP_IDENTITY, ""),
                   prefs.getBool(NVS_KEY_DEBUGAP, DEFAULT_DEBUG_AP_ENABLED),
                   prefs.getUChar(NVS_KEY_CAMPROF, CAM_PROFILE_DEFAULT),
@@ -81,6 +85,7 @@ void loadCredentials() {
 void saveSettings(const String &ssid,
                   const String &passInput,
                   const String &apiKeyInput,
+                  const String &modelInput,
                   const String &eapIdentity,
                   bool debugApEnabled,
                   uint8_t cameraProfile,
@@ -89,12 +94,15 @@ void saveSettings(const String &ssid,
         (passInput.length() == 0 && ssid == savedSSID) ? savedPass : passInput;
     const String effectiveApiKey =
         (apiKeyInput.length() > 0) ? apiKeyInput : savedAPIKey;
+    const String effectiveModel =
+        (modelInput.length() > 0) ? modelInput : savedModel;
     const uint8_t effectiveCameraProfile = normalizeCameraProfileValue(cameraProfile);
 
     prefs.begin(NVS_NAMESPACE, false);
     prefs.putString(NVS_KEY_SSID, ssid);
     prefs.putString(NVS_KEY_PASS, effectivePass);
     prefs.putString(NVS_KEY_APIKEY, effectiveApiKey);
+    prefs.putString(NVS_KEY_MODEL, effectiveModel);
     prefs.putString(NVS_KEY_EAP_IDENTITY, eapIdentity);
     prefs.putBool(NVS_KEY_DEBUGAP, debugApEnabled);
     prefs.putUChar(NVS_KEY_CAMPROF, effectiveCameraProfile);
@@ -104,6 +112,7 @@ void saveSettings(const String &ssid,
     cacheSettings(ssid,
                   effectivePass,
                   effectiveApiKey,
+                  effectiveModel,
                   eapIdentity,
                   debugApEnabled,
                   effectiveCameraProfile,
@@ -111,6 +120,9 @@ void saveSettings(const String &ssid,
 }
 
 String getAPIKey() { return savedAPIKey; }
+String getModel() {
+    return savedModel.length() > 0 ? savedModel : String(DEFAULT_MODEL);
+}
 String getEapIdentity() { return savedEapIdentity; }
 bool isEnterprise() { return savedEapIdentity.length() > 0; }
 bool hasCredentials() { return savedSSID.length() > 0 && savedAPIKey.length() > 0; }
@@ -135,12 +147,17 @@ void startWiFiStation() {
     WiFi.setAutoReconnect(true);
 
     if (isEnterprise()) {
+#ifdef CONFIG_ESP_WPA_ENABLED
         Serial.printf("WPA2-Enterprise (PEAP) identity: %s\n", savedEapIdentity.c_str());
         esp_eap_client_set_identity((uint8_t *)savedEapIdentity.c_str(), savedEapIdentity.length());
         esp_eap_client_set_username((uint8_t *)savedEapIdentity.c_str(), savedEapIdentity.length());
         esp_eap_client_set_password((uint8_t *)savedPass.c_str(), savedPass.length());
         esp_wifi_sta_enterprise_enable();
         WiFi.begin(savedSSID.c_str());
+#else
+        // WPA-Enterprise (PEAP) not compiled in; fall back to PSK auth.
+        WiFi.begin(savedSSID.c_str(), savedPass.c_str());
+#endif
     } else {
         WiFi.begin(savedSSID.c_str(), savedPass.c_str());
     }
@@ -222,7 +239,9 @@ void disconnect() {
     connectPending = false;
     stopConfigPortal();
     debugApStarted = false;
+#ifdef CONFIG_ESP_WPA_ENABLED
     esp_wifi_sta_enterprise_disable();
+#endif
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     Serial.println("WiFi disconnected");
@@ -322,6 +341,7 @@ void startConfigPortal() {
     configServer.on("/", HTTP_GET, []() {
         WebUi::PortalState state;
         state.savedSSID = savedSSID;
+        state.savedModel = getModel();
         state.savedEapIdentity = savedEapIdentity;
         state.hasApiKey = savedAPIKey.length() > 0;
         state.debugApEnabled = savedDebugApEnabled;
@@ -334,6 +354,7 @@ void startConfigPortal() {
         const String ssid = configServer.arg("ssid");
         const String pass = configServer.arg("pass");
         const String apikey = configServer.arg("apikey");
+        const String model = configServer.arg("model");
         const String eapIdentity = configServer.arg("eap_identity");
         const bool debugApEnabled = configServer.hasArg("debugap");
         const bool photoRecapEnabled = configServer.hasArg("photo_recap");
@@ -350,6 +371,7 @@ void startConfigPortal() {
         saveSettings(ssid,
                      pass,
                      apikey,
+                     model,
                      eapIdentity,
                      debugApEnabled,
                      cameraProfile,

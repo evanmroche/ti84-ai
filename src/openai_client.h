@@ -21,7 +21,6 @@ constexpr uint16_t kHttpConnectTimeoutMs = 15000;
 constexpr uint32_t kHttpRequestTimeoutMs = 60000;
 constexpr size_t kResponseParseSlack = 4096;
 constexpr size_t kErrorParseSlack = 2048;
-constexpr size_t kResponseIdDocCapacity = 128;
 constexpr char kDefaultVisionPrompt[] = "Read the image and answer.";
 
 struct RequestOptions {
@@ -38,7 +37,10 @@ struct RequestResult {
     String rawBody = "";
 };
 
-String previousResponseId = "";
+// OpenRouter has no server-side conversation storage, so keep the last
+// user/assistant exchange locally and resend it as message history.
+String historyUser = "";
+String historyAssistant = "";
 
 void appendJsonString(String &out, const String &value) {
     out += '"';
@@ -72,8 +74,9 @@ bool shouldStoreResponse(const RequestOptions &options) {
     return !options.isVision && options.updateConversationState;
 }
 
-bool shouldUsePreviousResponse(const RequestOptions &options) {
-    return options.includePreviousResponse && previousResponseId.length() > 0;
+bool shouldUseHistory(const RequestOptions &options) {
+    return options.includePreviousResponse &&
+           (historyUser.length() > 0 || historyAssistant.length() > 0);
 }
 
 String buildVisionInstructions() {
@@ -116,32 +119,30 @@ bool ensureOpenAIHostResolves() {
     return false;
 }
 
-void addTextInputMessage(JsonArray input, const char *role, const String &text) {
-    JsonObject message = input.createNestedObject();
+void addTextMessage(JsonArray messages, const char *role, const String &text) {
+    JsonObject message = messages.createNestedObject();
     message["role"] = role;
-    JsonArray content = message.createNestedArray("content");
-    JsonObject part = content.createNestedObject();
-    part["type"] = "input_text";
-    part["text"] = text;
+    message["content"] = text;
 }
 
 String buildTextRequestBody(const RequestOptions &options) {
+    const String model = WifiManager::getModel();
     const size_t capacity =
-        1536 + options.instructions.length() + options.userMessage.length() + previousResponseId.length();
+        1536 + options.instructions.length() + options.userMessage.length() +
+        historyUser.length() + historyAssistant.length();
     DynamicJsonDocument doc(capacity);
 
-    doc["model"] = OPENAI_MODEL;
-    doc["instructions"] = options.instructions;
+    doc["model"] = model;
+    doc["max_tokens"] = kMaxOutputTokens;
     doc["reasoning"]["effort"] = OPENAI_REASONING_EFFORT;
-    doc["max_output_tokens"] = kMaxOutputTokens;
-    doc["store"] = shouldStoreResponse(options);
 
-    if (shouldUsePreviousResponse(options)) {
-        doc["previous_response_id"] = previousResponseId;
+    JsonArray messages = doc.createNestedArray("messages");
+    addTextMessage(messages, "system", options.instructions);
+    if (shouldUseHistory(options)) {
+        addTextMessage(messages, "user", historyUser);
+        addTextMessage(messages, "assistant", historyAssistant);
     }
-
-    JsonArray input = doc.createNestedArray("input");
-    addTextInputMessage(input, "user", options.userMessage);
+    addTextMessage(messages, "user", options.userMessage);
 
     String body;
     body.reserve(capacity);
@@ -154,28 +155,28 @@ String buildVisionRequestBody(const RequestOptions &options) {
     // ArduinoJson would duplicate a very large base64 string in RAM, which makes
     // TLS uploads noticeably less reliable on the ESP32. The text-only path can
     // use ArduinoJson safely because those payloads stay small.
+    const String model = WifiManager::getModel();
     const String prompt = options.userMessage.length() > 0
         ? options.userMessage
         : String(kDefaultVisionPrompt);
 
     String body;
     // Reserve once so we do not keep reallocating while appending a 100KB+ image.
-    body.reserve(strlen(OPENAI_MODEL) + options.instructions.length() + prompt.length() +
-                 options.imageBase64.length() + 256);
+    body.reserve(model.length() + options.instructions.length() + prompt.length() +
+                 options.imageBase64.length() + 384);
     body += "{\"model\":";
-    appendJsonString(body, OPENAI_MODEL);
-    body += ",\"instructions\":";
+    appendJsonString(body, model);
+    body += ",\"messages\":[{\"role\":\"system\",\"content\":";
     appendJsonString(body, options.instructions);
-    body += ",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":";
+    body += "},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":";
     appendJsonString(body, prompt);
-    body += "},{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,";
+    body += "},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,";
     body += options.imageBase64;
-    body += "\"}]}],\"max_output_tokens\":";
+    body += "\"}}]}],\"max_tokens\":";
     body += String(kMaxOutputTokens);
     body += ",\"reasoning\":{\"effort\":";
     appendJsonString(body, OPENAI_REASONING_EFFORT);
-    body += "}";
-    body += ",\"store\":false}";
+    body += "}}";
     return body;
 }
 
@@ -188,48 +189,68 @@ String extractOutputText(const String &rawResponse) {
     DynamicJsonDocument doc(rawResponse.length() + kResponseParseSlack);
     const DeserializationError err = deserializeJson(doc, rawResponse);
     if (err) {
-        return "Error: malformed response";
+        // Surface the reason (NoMemory vs truncated JSON) so the calculator
+        // screen and serial log identify the cause without extra tooling.
+        Serial.printf("Response parse failed: %s (len=%u)\n",
+                      err.c_str(), (unsigned)rawResponse.length());
+        Serial.println(rawResponse.substring(0, 300));
+        return "Error: malformed (" + String(err.c_str()) + ")";
     }
 
-    JsonArray output = doc["output"].as<JsonArray>();
-    if (output.isNull()) {
+    // Chat completions: choices[0].message.content. Some models return content
+    // as an array of parts, so handle both shapes.
+    JsonVariant contentVariant = doc["choices"][0]["message"]["content"];
+    if (contentVariant.is<const char *>()) {
+        const char *text = contentVariant.as<const char *>();
+        return text[0] != '\0' ? String(text) : String("Error: no content in response");
+    }
+
+    JsonArray parts = contentVariant.as<JsonArray>();
+    if (parts.isNull()) {
         return "Error: no content in response";
     }
 
     String content;
-    for (JsonObject item : output) {
-        const char *itemType = item["type"] | "";
-        if (strcmp(itemType, "message") != 0) {
-            continue;
-        }
-
-        JsonArray parts = item["content"].as<JsonArray>();
-        for (JsonObject part : parts) {
-            const char *partType = part["type"] | "";
-            const char *text = part["text"] | "";
-            if ((strcmp(partType, "output_text") == 0 || strcmp(partType, "text") == 0) &&
-                text[0] != '\0') {
-                content += text;
-            }
+    for (JsonObject part : parts) {
+        const char *text = part["text"] | "";
+        if (text[0] != '\0') {
+            content += text;
         }
     }
 
     return content.length() > 0 ? content : String("Error: no content in response");
 }
 
-String extractResponseId(const String &rawResponse) {
-    StaticJsonDocument<32> filter;
-    filter["id"] = true;
+String buildConversationState() {
+    String state;
+    state.reserve(historyUser.length() + historyAssistant.length() + 32);
+    state += "{\"u\":";
+    appendJsonString(state, historyUser);
+    state += ",\"a\":";
+    appendJsonString(state, historyAssistant);
+    state += "}";
+    return state;
+}
 
-    DynamicJsonDocument doc(kResponseIdDocCapacity);
-    const DeserializationError err =
-        deserializeJson(doc, rawResponse, DeserializationOption::Filter(filter));
-    if (err) {
-        return "";
+void restoreConversationState(const String &state) {
+    StaticJsonDocument<64> filter;
+    filter["u"] = true;
+    filter["a"] = true;
+
+    DynamicJsonDocument doc(state.length() + kErrorParseSlack);
+    if (deserializeJson(doc, state, DeserializationOption::Filter(filter))) {
+        historyUser = "";
+        historyAssistant = "";
+        return;
     }
 
-    const char *id = doc["id"] | "";
-    return String(id);
+    historyUser = doc["u"] | "";
+    historyAssistant = doc["a"] | "";
+}
+
+void storeConversationState(const String &userMessage, const String &assistantResponse) {
+    historyUser = userMessage;
+    historyAssistant = assistantResponse;
 }
 
 String extractErrorMessage(const String &rawResponse) {
@@ -258,7 +279,10 @@ RequestResult runRequest(const String &body, const String &apiKey) {
     WiFiClientSecure client;
     client.setInsecure();
     client.setHandshakeTimeout(30);
-    client.setTimeout(30);
+    // Vision + reasoning responses can take a while before the first body
+    // byte arrives. A short socket read timeout truncates the body and the
+    // truncated JSON fails to parse ("malformed response").
+    client.setTimeout(90);
 
     HTTPClient http;
     const String url = "https://" + String(OPENAI_HOST) + String(OPENAI_PATH);
@@ -303,16 +327,17 @@ RequestResult runRequestWithRetry(const String &body, const String &apiKey) {
 }  // namespace
 
 void clearConversation() {
-    previousResponseId = "";
+    historyUser = "";
+    historyAssistant = "";
     Serial.println("Conversation cleared");
 }
 
-String conversationResponseId() {
-    return previousResponseId;
+String conversationState() {
+    return buildConversationState();
 }
 
-void setConversationResponseId(const String &responseId) {
-    previousResponseId = responseId;
+void setConversationState(const String &state) {
+    restoreConversationState(state);
 }
 
 String chat(const String &userMessage,
@@ -340,15 +365,22 @@ String chat(const String &userMessage,
         return "DNS ERROR";
     }
 
-    const String body = buildRequestBody(options);
-    RequestResult result = runRequestWithRetry(body, apiKey);
+    RequestResult result;
+    {
+        // Scoped so the (potentially large) request body is freed before the
+        // response JSON document is allocated.
+        const String body = buildRequestBody(options);
+        result = runRequestWithRetry(body, apiKey);
+    }
+    // Free the vision payload copy too; it is not needed after the request.
+    options.imageBase64 = "";
 
     String response;
     if (result.httpCode == 200) {
         response = extractOutputText(result.rawBody);
 
         if (shouldStoreResponse(options)) {
-            previousResponseId = extractResponseId(result.rawBody);
+            storeConversationState(options.userMessage, response);
         }
     } else if (result.httpCode > 0) {
         response = "API error " + String(result.httpCode) + ": " +
