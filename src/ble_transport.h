@@ -31,12 +31,17 @@ namespace BleTransport {
 namespace {
 
 constexpr uint8_t kFramesPerPump = 24;  // cap frames notified per pump() call
-constexpr size_t kFrameBufLen = 512;    // MTU-3 cap; attribute max is 512
+// Largest frame: 3-byte header + (MTU - 6) chunk. The preferred MTU is 517
+// and BLE allows up to 527, so size for 3 + (527 - 6) = 524 with slack.
+constexpr size_t kFrameBufLen = 528;
+// RESP value cap: the largest frame the phone can write at MTU 527, so a
+// big-MTU write is never truncated by the attribute limit (default 512).
+constexpr uint16_t kRespMaxLen = 524;
 constexpr uint8_t kRespSlots = 2;       // completed responses waiting to drain
-constexpr size_t kInfoJsonLen = 128;
+constexpr size_t kInfoJsonLen = 192;
 
 struct QueueEntry {
-    uint16_t msgId;
+    uint8_t msgId;
     std::vector<uint8_t> payload;
     size_t offset = 0;     // bytes already notified
     uint8_t nextFrag = 0;  // fragIndex of the next frame to send
@@ -44,7 +49,7 @@ struct QueueEntry {
 };
 
 struct RespSlot {
-    uint16_t msgId = 0;
+    uint8_t msgId = 0;
     size_t len = 0;
     bool ready = false;
 };
@@ -60,10 +65,10 @@ uint16_t g_mtu = 23;
 uint16_t g_connHandle = 0;
 
 // Completed responses (written by onWrite under the lock, drained by the
-// loop task). g_overflow flags a response that exceeded kMaxResponseBytes.
+// loop task). g_overflow flags a response that exceeded kMaxMessageBytes.
 RespSlot g_resp[kRespSlots];
-uint8_t g_respData[kRespSlots][frame::kMaxResponseBytes];
-uint16_t g_overflowMsgId = 0;
+uint8_t g_respData[kRespSlots][frame::kMaxMessageBytes];
+uint8_t g_overflowMsgId = 0;
 bool g_overflow = false;
 
 // Advertising / connection-parameter policy trackers (guarded by g_lock).
@@ -71,7 +76,7 @@ bool g_advEnabled = false;
 uint16_t g_appliedAdvInterval = 0;
 int8_t g_connParamsApplied = -1;  // -1 none, 0 active, 1 idle
 
-// Request queue. Owned by the loop task (enqueue/pump/dropHead/retryHead).
+// Request queue. Owned by the loop task (enqueue/pump/dropHead/restartHead).
 std::vector<QueueEntry> g_queue;
 
 NimBLEServer *g_server = nullptr;
@@ -176,11 +181,13 @@ class ReqCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 class RespCallbacks : public NimBLECharacteristicCallbacks {
+    // Keep this fast: decode, feed the reassembler, hand off a copy. All the
+    // parsing and matching happen on the loop task.
     void onWrite(NimBLECharacteristic *ch, NimBLEConnInfo &info) override {
         const NimBLEAttValue val = ch->getValue();
         if (val.size() < frame::kHeaderLen) return;
 
-        uint16_t msgId = 0;
+        uint8_t msgId = 0;
         uint8_t fragIndex = 0;
         bool last = false;
         frame::decodeHeader(val.data(), val.size(), msgId, fragIndex, last);
@@ -190,7 +197,8 @@ class RespCallbacks : public NimBLECharacteristicCallbacks {
         portENTER_CRITICAL(&g_lock);
         const frame::FeedResult res = g_reasm.feed(
             msgId, fragIndex, last,
-            val.data() + frame::kHeaderLen, val.size() - frame::kHeaderLen);
+            val.data() + frame::kHeaderLen, val.size() - frame::kHeaderLen,
+            millis());
 
         if (res == frame::FeedResult::kOverflow) {
             g_overflow = true;
@@ -209,6 +217,7 @@ class RespCallbacks : public NimBLECharacteristicCallbacks {
             g_resp[slot].len = g_reasm.size();
             memcpy(g_respData[slot], g_reasm.data(), g_reasm.size());
             g_resp[slot].ready = true;
+            g_reasm.release(msgId);
         }
         portEXIT_CRITICAL(&g_lock);
     }
@@ -225,9 +234,16 @@ class InfoCallbacks : public NimBLECharacteristicCallbacks {
         mtu = g_mtu;
         portEXIT_CRITICAL(&g_lock);
 
+        // First three fields are the phone-facing handshake: proto must be 1,
+        // fw is logged whole, maxMsg is the assembled-message cap. The rest
+        // are ESP32-side diagnostics.
         char json[kInfoJsonLen];
         int n = snprintf(json, sizeof(json),
-                         "{\"st\":%d,\"sub\":%d,\"mtu\":%u,\"q\":%u,\"heap\":%u}",
+                         "{\"proto\":%d,\"fw\":\"%s\",\"maxMsg\":%u,"
+                         "\"st\":%d,\"sub\":%d,\"mtu\":%u,\"q\":%u,\"heap\":%u}",
+                         ble::kProtoVersion,
+                         ble::kFwVersion,
+                         (unsigned)frame::kMaxMessageBytes,
                          conn ? (sub ? 2 : 1) : 0,
                          sub ? 1 : 0,
                          (unsigned)mtu,
@@ -255,6 +271,9 @@ void begin() {
     // Public address is the default; set it explicitly for clarity. The
     // ESP32 base MAC is stable across boots, so the app sees a stable peer.
     NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
+    // Preferred local MTU so iOS can pick its largest value (typical
+    // 185/247). Everything must still work at the default 23.
+    NimBLEDevice::setMTU(ble::kPreferredMtu);
 
     g_server = NimBLEDevice::createServer();
     g_server->setCallbacks(&g_serverCb);
@@ -267,7 +286,8 @@ void begin() {
     g_reqChar->setCallbacks(&g_reqCb);
 
     // RESP: phone -> ESP32. Write with response.
-    g_respChar = svc->createCharacteristic(ble::kRespUuid, NIMBLE_PROPERTY::WRITE);
+    g_respChar = svc->createCharacteristic(ble::kRespUuid, NIMBLE_PROPERTY::WRITE,
+                                           kRespMaxLen);
     g_respChar->setCallbacks(&g_respCb);
 
     // INFO: status JSON, read by the phone.
@@ -286,7 +306,7 @@ void begin() {
 
 // Queue a request payload for notification. Loop task only. Returns false
 // when the queue is full.
-bool enqueue(uint16_t msgId, const uint8_t *payload, size_t len) {
+bool enqueue(uint8_t msgId, const uint8_t *payload, size_t len) {
     if (g_queue.size() >= ble::kQueueLimit) return false;
     QueueEntry entry;
     entry.msgId = msgId;
@@ -315,7 +335,7 @@ void pump() {
     portEXIT_CRITICAL(&g_lock);
 
     if (!connected || !subscribed) return;
-    // maxChunkForMtu already excludes the 4-byte header and the ATT overhead.
+    // maxChunkForMtu already excludes the 3-byte header and the ATT overhead.
     const size_t payloadChunk = frame::maxChunkForMtu(mtu);
     if (payloadChunk == 0) return;
 
@@ -347,8 +367,8 @@ void pump() {
 }
 
 // Take one completed response. Loop task only. Returns false when no
-// response is pending. cap must be at least frame::kMaxResponseBytes.
-bool takeResponse(uint16_t *msgId, uint8_t *buf, size_t cap, size_t *len) {
+// response is pending. cap must be at least frame::kMaxMessageBytes.
+bool takeResponse(uint8_t *msgId, uint8_t *buf, size_t cap, size_t *len) {
     portENTER_CRITICAL(&g_lock);
     for (uint8_t i = 0; i < kRespSlots; i++) {
         if (!g_resp[i].ready) continue;
@@ -364,9 +384,9 @@ bool takeResponse(uint16_t *msgId, uint8_t *buf, size_t cap, size_t *len) {
     return false;
 }
 
-// True when the last completed response for msgId exceeded the cap.
+// True when the last completed response for a msgId exceeded the cap.
 // Loop task only.
-bool takeOverflow(uint16_t *msgId) {
+bool takeOverflow(uint8_t *msgId) {
     portENTER_CRITICAL(&g_lock);
     const bool has = g_overflow;
     if (has) {
@@ -377,10 +397,12 @@ bool takeOverflow(uint16_t *msgId) {
     return has;
 }
 
-// Reset the head entry so it re-notifies from fragment 0 (retry, same id).
-// Loop task only.
-bool retryHead(uint16_t msgId) {
-    if (g_queue.empty() || g_queue.front().msgId != msgId) return false;
+// Restart the head entry from fragment 0 under a FRESH msgId (retry or
+// deferred resend: same JSON id, new msgId, because the phone may still owe
+// a message tagged with the old one). Loop task only.
+bool restartHead(uint8_t newMsgId) {
+    if (g_queue.empty()) return false;
+    g_queue.front().msgId = newMsgId;
     g_queue.front().offset = 0;
     g_queue.front().nextFrag = 0;
     g_queue.front().sentDone = false;
@@ -396,7 +418,13 @@ size_t queueCount() {
     return g_queue.size();
 }
 
-uint16_t headMsgId() {
+// True when the head entry has been fully notified. Loop task only. The
+// relay client uses this to start the attempt deadline and the RTT clock.
+bool headSent() {
+    return !g_queue.empty() && g_queue.front().sentDone;
+}
+
+uint8_t headMsgId() {
     return g_queue.empty() ? 0 : g_queue.front().msgId;
 }
 

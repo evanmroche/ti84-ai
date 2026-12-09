@@ -13,40 +13,43 @@
 //   RESP     6B4821BA-0660-4685-8754-58209AA8B0D5  WRITE   (phone -> ESP32)
 //   INFO     7D0F0CCA-EF5C-4C18-B88E-14DA94063ABB  READ    (phone reads)
 //
-// Frame layout is defined in frame_codec.h: 4-byte header
-// (msgId u16 LE, fragIndex u8, flags u8 bit0 = LAST) + payload chunk,
-// header + chunk <= MTU - 3. Reassembled messages cap at 4096 bytes.
-// Retries reuse the same msgId.
+// Frame layout is defined in frame_codec.h: a 3-byte header (msgId u8,
+// fragIndex u8, flags u8 bit0 = LAST) + a payload chunk, header + chunk <=
+// MTU - 3. Reassembled messages cap at 4096 bytes in BOTH directions.
 //
 // Message payloads are JSON strings.
 //
 //   Request (REQ notify):
-//     {"id":<u16>,"method":"POST","url":"https://openrouter.ai/...",
-//      "headers":{...},"body":"<escaped json>"}
-//     or a time request: {"id":<u16>,"type":"time"}
+//     {"v":1,"id":"<hex>","method":"POST","url":"https://...",
+//      "headers":{...},"body":"<escaped>","b64":false,"timeoutMs":7000}
+//     id is the idempotency key (16 hex chars). The phone allowlists hosts;
+//     a host not on the list answers err "not_allowed".
 //
 //   Response (RESP write):
-//     {"id":<u16>,"err":<enum>,"status":<http>,"body":"<escaped>",
-//      "t":<epoch seconds>}
+//     {"v":1,"id":"...","status":200,"headers":{...},"body":"...",
+//      "b64":false,"err":null,"t":1765200000000}
+//     err is ALWAYS present and is a string or null. The phone picks the body
+//     encoding, so always check b64 before treating body as text. t is Unix
+//     time in MILLISECONDS, fresh on every send (including cached replays).
 //
-//   err semantics:
-//     0 ok        - response is complete, body holds the HTTP body
-//     1 deferred  - phone accepted the request and is still working;
-//                   ESP32 keeps waiting up to kDeferredWaitMs
-//     2 bad frame - phone could not parse the request
-//     3 timeout   - phone gave up waiting for its own HTTP response
-//     4 http      - phone got a non-2xx HTTP status
-//     5 internal  - phone-side error (no network, TLS, etc.)
+//   err values (see ErrCode):
+//     null        - done; the phone caches the response by id
+//     deferred    - the phone is working in the background; it caches this too
+//     too_large   - request over 4096 B; do not retry
+//     timeout     - the phone gave up on its HTTP call; retryable, not cached
+//     network     - phone-side network failure; retryable, not cached
+//     not_allowed - host not on the allowlist; no retry until it changes
+//     bad_request - the ESP32 sent something the phone could not parse
 //
-//   t: epoch seconds. Any response carrying t > kTimeMinEpoch updates the
-//   ESP32 RTC via settimeofday (replaces NTP).
+//   HTTP errors are NOT relay errors: a 404 arrives as err null, status 404.
 
 #include <stdint.h>
+#include <string.h>
 
 namespace ble {
 
-// Advertised device name. The iOS app scans for this name; it fits in the
-// advertising packet alongside the 128-bit service UUID (30 of 31 bytes).
+// Advertised device name. The picker matches on the service UUID, so the name
+// is cosmetic; it fits in the advertising packet alongside the 128-bit UUID.
 static const char kDeviceName[] = "TI84-AI";
 
 // GATT UUIDs (match the iOS app).
@@ -55,24 +58,65 @@ static const char kReqUuid[]     = "E05F9EA2-DA51-4E06-91DF-BD829E3CD62B";
 static const char kRespUuid[]    = "6B4821BA-0660-4685-8754-58209AA8B0D5";
 static const char kInfoUuid[]    = "7D0F0CCA-EF5C-4C18-B88E-14DA94063ABB";
 
-// err enum (see comment above).
-enum RelayErr : uint8_t {
-    kRelayOk       = 0,
-    kRelayDeferred = 1,
-    kRelayBadFrame = 2,
-    kRelayTimeout  = 3,
-    kRelayHttp     = 4,
-    kRelayInternal = 5,
+// INFO handshake values the phone reads.
+constexpr int kProtoVersion = 1;
+static const char kFwVersion[] = "1.1.0";
+
+// err values. errName() is the wire string; errParse() maps it back.
+enum class ErrCode : uint8_t {
+    kNone = 0,        // "null"  - done, cached by id
+    kDeferred,        // "deferred" - background, cached
+    kTooLarge,        // "too_large" - no retry
+    kTimeout,         // "timeout" - retryable, not cached
+    kNetwork,         // "network" - retryable, not cached
+    kNotAllowed,      // "not_allowed" - no retry until the allowlist changes
+    kBadRequest,      // "bad_request" - firmware bug, no retry
 };
 
+inline const char *errName(ErrCode e) {
+    switch (e) {
+        case ErrCode::kNone:       return "null";
+        case ErrCode::kDeferred:   return "deferred";
+        case ErrCode::kTooLarge:   return "too_large";
+        case ErrCode::kTimeout:    return "timeout";
+        case ErrCode::kNetwork:    return "network";
+        case ErrCode::kNotAllowed: return "not_allowed";
+        case ErrCode::kBadRequest: return "bad_request";
+    }
+    return "null";
+}
+
+// Map a wire err string back to ErrCode. A null pointer (JSON null) or an
+// empty/unrecognised string maps to kNone. Returns true when recognised.
+inline bool errParse(const char *s, ErrCode &out) {
+    if (s == nullptr || s[0] == '\0') { out = ErrCode::kNone; return false; }
+    if (strcmp(s, "deferred") == 0)   { out = ErrCode::kDeferred; return true; }
+    if (strcmp(s, "too_large") == 0)  { out = ErrCode::kTooLarge; return true; }
+    if (strcmp(s, "timeout") == 0)    { out = ErrCode::kTimeout; return true; }
+    if (strcmp(s, "network") == 0)    { out = ErrCode::kNetwork; return true; }
+    if (strcmp(s, "not_allowed") == 0){ out = ErrCode::kNotAllowed; return true; }
+    if (strcmp(s, "bad_request") == 0){ out = ErrCode::kBadRequest; return true; }
+    out = ErrCode::kNone;
+    return false;
+}
+
+// True when a terminal err is worth retrying (the phone did not cache it).
+inline bool errRetryable(ErrCode e) {
+    return e == ErrCode::kTimeout || e == ErrCode::kNetwork;
+}
+
 // Timing and queue policy.
-constexpr unsigned long kRelayTimeoutMs    = 60000;  // wait for a response after the request is fully sent
-constexpr unsigned long kRelayGraceMs      = 3000;   // extra wait past the request timeout (once per attempt)
-constexpr unsigned long kTimeWaitMs        = 15000;  // wait for a time-sync response
-constexpr unsigned long kDeferredWaitMs    = 60000;  // wait after a deferred response
-constexpr uint8_t       kRetries           = 3;      // retries per request, same msgId
-constexpr unsigned long kRetryBackoffMs[]  = {1000, 5000, 15000};
-constexpr uint8_t       kQueueLimit        = 4;      // pending REQ frames before subscribe
+constexpr unsigned long kTimeoutMs        = 7000;    // request "timeoutMs": phone HTTP budget, one round trip
+constexpr unsigned long kResponseTimeoutMs = kTimeoutMs + 3000;  // ESP32 per-attempt deadline
+constexpr unsigned long kDeferredResendMs = 30000;   // resend the same id while deferred
+constexpr unsigned long kDeferredMaxMs    = 120000;  // give up after this long deferred
+constexpr uint8_t       kRetries          = 3;       // retries per request, same id
+constexpr unsigned long kRetryBackoffMs[] = {1000, 5000, 15000};
+constexpr uint8_t       kQueueLimit       = 4;       // pending REQ frames before subscribe
+
+// Preferred local MTU so iOS can pick its largest value (typical 185/247).
+// Must still work at the default 23.
+constexpr uint16_t kPreferredMtu = 517;
 
 // Advertising policy: 20 ms for 30 s, then one of Apple's listed intervals.
 constexpr unsigned long kAdvFastWindowMs   = 30000;
@@ -91,7 +135,7 @@ constexpr uint16_t kConnActiveMax    = 30;   // 37.5 ms
 constexpr uint16_t kConnActiveLatency = 0;
 constexpr uint16_t kConnActiveTimeout = 6000;
 
-// RTC sanity threshold: reject epoch values below this (11 Nov 2023).
-constexpr int64_t kTimeMinEpoch = 1700000000;
+// RTC sanity threshold: reject epoch values below this (11 Nov 2023), in ms.
+constexpr int64_t kTimeMinEpochMs = 1700000000000LL;
 
 } // namespace ble

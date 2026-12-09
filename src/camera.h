@@ -234,6 +234,50 @@ String captureBase64() {
     return result;
 }
 
+// Capture until the base64 fits maxB64Bytes. Relay requests cap at 4096
+// bytes total, so a full-size photo cannot go through: walk the sensor down
+// (configured preset -> QQVGA -> 96x96, compressing harder at each step) and
+// return the largest capture that fits. Returns "" when every step fails or
+// none fits. The sensor is restored to the configured preset afterwards so
+// later debug previews keep full quality.
+String captureBase64Fit(size_t maxB64Bytes) {
+    if (!initialized && !init()) return "";
+
+    struct Step {
+        framesize_t size;
+        int quality;
+    };
+    static const Step kSteps[] = {
+        {configuredFrameSize, configuredJpegQuality},
+        {FRAMESIZE_QQVGA, 10},
+        {FRAMESIZE_QQVGA, 20},
+        {FRAMESIZE_96X96, 20},
+    };
+    constexpr size_t kStepCount = sizeof(kSteps) / sizeof(kSteps[0]);
+
+    sensor_t *s = esp_camera_sensor_get();
+    String result;
+    for (size_t i = 0; i < kStepCount; i++) {
+        if (s) {
+            s->set_framesize(s, kSteps[i].size);
+            s->set_quality(s, kSteps[i].quality);
+        }
+        String b64 = captureBase64();
+        Serial.printf("Vision step %u: %u b64 chars (budget %u)\n",
+                      (unsigned)i, (unsigned)b64.length(), (unsigned)maxB64Bytes);
+        if (b64.length() > 0 && b64.length() <= maxB64Bytes) {
+            result = b64;
+            break;
+        }
+    }
+
+    if (s) {
+        s->set_framesize(s, configuredFrameSize);
+        s->set_quality(s, configuredJpegQuality);
+    }
+    return result;
+}
+
 bool capturePreviewJpeg(uint8_t **outBuf, size_t *outLen) {
     if (!outBuf || !outLen) return false;
 

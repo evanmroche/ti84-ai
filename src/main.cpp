@@ -60,10 +60,9 @@ PendingTextCommand pendingTextCommand = PendingTextCommand::None;
 unsigned long lastHeartbeat = 0;
 unsigned long sendProgramAt = 0;
 
-// BLE connect wait (calculator CONNECT command) and phone-link edge tracking.
+// BLE connect wait (calculator CONNECT command).
 bool connectBlePending = false;
 unsigned long connectBleDeadline = 0;
-bool bleWasConnected = false;
 
 int currentTopLine = 0;
 int totalResponseLines = 0;
@@ -467,7 +466,10 @@ void cmdConfigure() {
 }
 
 void cmdSnapSolve() {
-    String imageBase64 = Camera::captureBase64();
+    // The relay request caps at 4096 bytes, so capture the largest image
+    // that fits the envelope budget (smaller steps down to 96x96).
+    const size_t budget = OpenAI::visionImageBudget();
+    String imageBase64 = Camera::captureBase64Fit(budget);
     if (imageBase64.length() == 0) {
         queueError("CAMERA FAIL");
         return;
@@ -683,22 +685,14 @@ void setup() {
 void loop() {
     cbl.eventLoopTick(true);
 
-    // Phone-link edge: when the phone connects, ask for the time so the RTC
-    // is set before the first request (the phone replaces NTP here).
-    const bool bleConnected = BleTransport::connected();
-    if (bleConnected && !bleWasConnected) {
-        if (!RelayClient::busy()) {
-            RelayClient::requestTime();
-        }
-    }
-    bleWasConnected = bleConnected;
-
     // Keep the transport pumping outside blocking calls: advertising policy,
     // connection params, and the request queue.
     BleTransport::poll();
     if (RelayClient::busy()) {
-        // A request is in flight outside OpenAI::runRequest (e.g. a time
-        // sync); drive it so it can finish or time out.
+        // A request is in flight outside OpenAI::runRequest; drive it so it
+        // can finish, resend while deferred, or time out. The RTC syncs from
+        // the "t" field of any response, so there is no connect-edge time
+        // request any more.
         RelayClient::poll();
     }
 

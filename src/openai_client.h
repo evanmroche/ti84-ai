@@ -19,6 +19,13 @@ constexpr int kTransportErrorCode = -1;
 constexpr size_t kResponseParseSlack = 4096;
 constexpr size_t kErrorParseSlack = 2048;
 constexpr char kDefaultVisionPrompt[] = "Read the image and answer.";
+// Largest relay message, both directions (frame_codec.h).
+constexpr size_t kMaxRequestBytes = frame::kMaxMessageBytes;
+// Fixed cost of wrapping a vision body in the relay envelope: the JSON
+// wrapper (~214 B + API key), the body skeleton (~225 B + model), quote
+// doubling from escaping (~64 B), and safety slack. runRequest's cap check
+// is the final guard; this estimate only sizes the camera capture.
+constexpr size_t kVisionEnvelopeOverhead = 214 + 225 + 64 + 128;
 
 struct RequestOptions {
     String userMessage;
@@ -32,8 +39,9 @@ struct RequestOptions {
 struct RequestResult {
     int httpCode = kTransportErrorCode;
     String rawBody = "";
-    ble::RelayErr relayErr = ble::kRelayOk;  // relay-side failure code
-    bool tooLong = false;                    // response exceeded the 4 KB cap
+    ble::ErrCode relayErr = ble::ErrCode::kNone;  // relay-side failure code
+    bool tooLong = false;          // response exceeded the 4096 B cap
+    bool requestTooLarge = false;  // envelope exceeded the 4096 B request cap
 };
 
 // OpenRouter has no server-side conversation storage, so keep the last
@@ -84,6 +92,17 @@ String buildVisionInstructions() {
         instructions += CAMERA_RECAP_SUFFIX;
     }
     return instructions;
+}
+
+// Largest base64 image (chars) that still fits the 4096 B request cap for
+// the snap-solve path. Camera::captureBase64Fit re-captures smaller until
+// the image fits this budget.
+size_t visionImageBudgetFor(const String &instructions, const String &prompt) {
+    const size_t fixed = kVisionEnvelopeOverhead +
+                         WifiManager::getAPIKey().length() +
+                         WifiManager::getModel().length() +
+                         instructions.length() + prompt.length();
+    return fixed < kMaxRequestBytes ? kMaxRequestBytes - fixed : 0;
 }
 
 void addTextMessage(JsonArray messages, const char *role, const String &text) {
@@ -243,8 +262,7 @@ String extractErrorMessage(const String &rawResponse) {
 RequestResult runRequest(const String &body, const String &apiKey) {
     RequestResult result;
 
-    // Wait for any in-flight request (e.g. a connect-time time sync) to
-    // finish before queueing this one.
+    // Wait for any in-flight request to finish before queueing this one.
     const unsigned long waitStart = millis();
     while (RelayClient::busy() && millis() - waitStart < 20000) {
         BleTransport::poll();
@@ -253,34 +271,42 @@ RequestResult runRequest(const String &body, const String &apiKey) {
     }
 
     const String url = "https://" + String(OPENAI_HOST) + String(OPENAI_PATH);
-    const uint16_t msgId = RelayClient::reserveId();
+    const String id = RelayClient::newId();
 
     // Build the relay envelope. The chat-completions body is embedded as a
     // JSON string value, so appendJsonString escapes quotes and backslashes.
     String env;
-    env.reserve(body.length() * 2 + 320);
-    env += "{\"id\":";
-    env += String(msgId);
-    env += ",\"method\":\"POST\",\"url\":\"";
+    env.reserve(body.length() + 512);
+    env += "{\"v\":1,\"id\":\"";
+    env += id;
+    env += "\",\"method\":\"POST\",\"url\":\"";
     env += url;
     env += "\",\"headers\":{\"Content-Type\":\"application/json\",";
     env += "\"Authorization\":\"Bearer ";
     env += apiKey;
     env += "\"},\"body\":";
     appendJsonString(env, body);
+    env += ",\"b64\":false,\"timeoutMs\":";
+    env += String(ble::kTimeoutMs);
     env += "}";
 
-    Serial.printf("[relay] sending id=%u env=%u bytes\n",
-                  (unsigned)msgId, (unsigned)env.length());
+    Serial.printf("[relay] sending id=%s env=%u bytes\n",
+                  id.c_str(), (unsigned)env.length());
 
-    if (!RelayClient::send(msgId, (const uint8_t *)env.c_str(), env.length())) {
+    const RelayClient::SendResult sr =
+        RelayClient::send(id, (const uint8_t *)env.c_str(), env.length());
+    if (sr == RelayClient::SendResult::kTooLarge) {
+        result.requestTooLarge = true;
+        return result;
+    }
+    if (sr == RelayClient::SendResult::kBusy) {
         result.rawBody = "relay busy";
         return result;
     }
     env = "";  // the queue entry holds its own copy now
 
-    // Block until the phone delivers a terminal response. The relay state
-    // machine (retries, grace, deferred) runs inside these polls.
+    // Block until the phone delivers a terminal outcome. The relay state
+    // machine (retries, deferred resends, clock sync) runs inside these polls.
     RelayClient::Result r;
     for (;;) {
         BleTransport::poll();
@@ -289,13 +315,15 @@ RequestResult runRequest(const String &body, const String &apiKey) {
         delay(5);
     }
 
-    Serial.printf("[relay] done id=%u err=%d status=%d bodyLen=%u tooLong=%d\n",
-                  (unsigned)r.msgId, (int)r.err, r.status,
+    Serial.printf("[relay] done id=%s msgId=%u err=%s status=%d bodyLen=%u tooLong=%d\n",
+                  r.id.c_str(), (unsigned)r.msgId, ble::errName(r.err), r.status,
                   (unsigned)r.body.length(), r.tooLong ? 1 : 0);
 
     result.relayErr = r.err;
     result.tooLong = r.tooLong;
-    if (r.err == ble::kRelayOk || r.err == ble::kRelayHttp) {
+    if (r.err == ble::ErrCode::kNone) {
+        // Done. HTTP errors are NOT relay errors: they arrive here with the
+        // status set and the body holding the error JSON.
         result.httpCode = r.status;
         result.rawBody = r.body;
     } else {
@@ -305,6 +333,14 @@ RequestResult runRequest(const String &body, const String &apiKey) {
 }
 
 }  // namespace
+
+// Base64 budget (chars) for the snap-solve image; pass it to
+// Camera::captureBase64Fit(). The 4096 B relay request cap means a
+// full-size photo cannot go through, so the camera captures smaller.
+size_t visionImageBudget() {
+    return visionImageBudgetFor(buildVisionInstructions(),
+                                String(kDefaultVisionPrompt));
+}
 
 void clearConversation() {
     historyUser = "";
@@ -348,18 +384,19 @@ String chat(const String &userMessage,
     options.imageBase64 = "";
 
     String response;
-    if (result.tooLong) {
-        response = "Error: response too long";
-    } else if (result.relayErr == ble::kRelayTimeout) {
-        response = "RELAY TIMEOUT";
-    } else if (result.relayErr == ble::kRelayInternal) {
-        response = "PHONE NET ERROR";
-    } else if (result.relayErr == ble::kRelayBadFrame) {
-        response = "RELAY BAD FRAME";
-    } else if (result.relayErr == ble::kRelayHttp) {
-        response = "API error " + String(result.httpCode) + ": " +
-                   extractErrorMessage(result.rawBody);
+    if (result.requestTooLarge) {
+        response = "REQUEST TOO LARGE";
         Serial.println(response);
+    } else if (result.tooLong) {
+        response = "RESPONSE TOO LONG";
+    } else if (result.relayErr == ble::ErrCode::kTimeout) {
+        response = "RELAY TIMEOUT";
+    } else if (result.relayErr == ble::ErrCode::kNetwork) {
+        response = "PHONE NET ERROR";
+    } else if (result.relayErr == ble::ErrCode::kNotAllowed) {
+        response = "HOST NOT ALLOWED";
+    } else if (result.relayErr == ble::ErrCode::kBadRequest) {
+        response = "RELAY BAD REQUEST";
     } else if (result.httpCode == 200) {
         response = extractOutputText(result.rawBody);
 

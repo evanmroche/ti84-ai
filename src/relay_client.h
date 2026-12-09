@@ -2,75 +2,79 @@
 
 // Relay request client.
 //
-// Owns the single in-flight request: retries with backoff (same msgId),
-// the deferred-response wait, the timeout + grace path, response parsing,
-// and RTC sync from the phone's epoch. The request queue lives in
-// BleTransport; this module drives it from poll().
+// Owns the single in-flight request: id/msgId allocation, the retry and
+// deferred state machine (relay_policy::Machine, pure and unit-tested),
+// response parsing, id-based matching, and RTC sync from the phone's
+// millisecond epoch. The request queue lives in BleTransport; this module
+// drives it from poll().
 //
-// States:
-//   Sending  - the request is queued and being notified; waiting for a
-//              response. Deadline = send + kRelayTimeoutMs (kTimeWaitMs for
-//              time requests). One kRelayGraceMs extension is allowed after
-//              the deadline, then a retry.
-//   BackOff  - waiting kRetryBackoffMs[n] before re-notifying (same id).
+// Matching: responses are matched by their JSON "id", never by the frame
+// msgId - a late deferred reply reuses the original request's msgId, and
+// retries deliberately use fresh msgIds. The one exception is a message with
+// an empty id (err "too_large"), which is matched by the frame msgId.
 //
-// Terminal phone error codes (bad frame, http, internal) fail without retry.
-// kRelayDeferred resets the deadline without using a retry. An exhausted
-// retry budget, or a response over the 4 KB reassembly cap, ends the request.
+// Timing: the per-attempt deadline is timeoutMs + 3000 and starts when the
+// last request fragment has been notified. Retryable failures (phone err
+// "timeout"/"network", or the deadline) re-send the SAME id under a FRESH
+// msgId after backoff. err "deferred" keeps the request open and re-sends the
+// same id every ~30 s until a final result arrives.
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_random.h>
+#include <mbedtls/base64.h>
 
 #include "ble_protocol.h"
 #include "ble_transport.h"
+#include "relay_id.h"
+#include "relay_policy.h"
 #include "time_sync.h"
 
 namespace RelayClient {
 
-enum class State : uint8_t {
-    Idle = 0,
-    Sending = 1,
-    BackOff = 2,
+enum class SendResult : uint8_t {
+    kOk = 0,
+    kBusy,      // a request is already in flight (or the queue is full)
+    kTooLarge,  // envelope exceeds the 4096 B request cap; not sent
 };
 
 struct Result {
-    bool received = false;   // a terminal response arrived (ok or err)
-    bool tooLong = false;    // response exceeded the 4 KB reassembly cap
-    uint16_t msgId = 0;
-    ble::RelayErr err = ble::kRelayOk;
+    bool received = false;   // a terminal outcome arrived (result or give-up)
+    bool tooLong = false;    // response exceeded the 4096 B reassembly cap
+    String id;               // id of the request this result belongs to
+    uint8_t msgId = 0;       // frame msgId of the triggering message
+    ble::ErrCode err = ble::ErrCode::kNone;
     int status = 0;          // HTTP status from the phone
     String body;             // response body (unescaped by ArduinoJson)
 };
 
 namespace {
 
-constexpr uint16_t kMsgIdStart = 1;  // 0 is never used as an id
-
-State g_state = State::Idle;
-uint16_t g_msgId = 0;
-uint16_t g_nextMsgId = kMsgIdStart;
-uint8_t g_retry = 0;            // retries used on the current request
-bool g_graceUsed = false;       // one grace extension per attempt
-bool g_timeRequest = false;     // current request is a time sync
-unsigned long g_deadline = 0;
-unsigned long g_backoffUntil = 0;
+relaypolicy::Machine g_machine;
+String g_currentId;          // id of the in-flight request
+uint8_t g_currentMsgId = 0;  // frame msgId of the in-flight request
+uint8_t g_nextMsgId = 1;     // frame msgId counter; wraps 255 -> 0
+bool g_rttArmed = false;     // true until the last request fragment went out
+unsigned long g_sentMs = 0;  // last request fragment send time (RTT clock)
 
 // Reassembled responses are copied here before parsing. Loop task only, so
 // no lock is needed; keeps the 4 KB buffer off the task stack.
-uint8_t g_respBuf[frame::kMaxResponseBytes];
+uint8_t g_respBuf[frame::kMaxMessageBytes];
 
-uint16_t nextMsgId() {
-    const uint16_t id = g_nextMsgId;
-    g_nextMsgId = uint16_t((uint32_t(g_nextMsgId) + 1) & 0xFFFF);
+uint8_t nextMsgId() {
+    const uint8_t id = g_nextMsgId;
+    g_nextMsgId = uint8_t(id + 1);  // wraps 255 -> 0
     return id;
 }
 
 struct Envelope {
     bool valid = false;
-    ble::RelayErr err = ble::kRelayOk;
+    String id;
+    ble::ErrCode err = ble::ErrCode::kNone;
     int status = 0;
     String body;
-    int64_t t = -1;
+    bool bodyIsB64 = false;  // the phone picks the body encoding
+    int64_t t = -1;  // Unix ms, fresh on every phone send
 };
 
 Envelope decodeEnvelope(const uint8_t *buf, size_t len) {
@@ -83,57 +87,41 @@ Envelope decodeEnvelope(const uint8_t *buf, size_t len) {
         return env;
     }
     env.valid = true;
-    env.err = ble::RelayErr(doc["err"] | (int)ble::kRelayOk);
+    env.id = doc["id"] | "";
+    // err is always present: JSON null (or absent) means kNone.
+    ble::errParse(doc["err"] | "", env.err);
     env.status = doc["status"] | 0;
     env.body = doc["body"] | "";
+    env.bodyIsB64 = doc["b64"] | false;
     if (!doc["t"].isNull()) env.t = doc["t"].as<int64_t>();
     return env;
 }
 
-void startSend() {
-    g_state = State::Sending;
-    const unsigned long timeout =
-        g_timeRequest ? ble::kTimeWaitMs : ble::kRelayTimeoutMs;
-    g_deadline = millis() + timeout;
-    BleTransport::pump();
-}
-
-void startBackoff() {
-    g_state = State::BackOff;
-    // g_retry counts retries already used (1-based here): retry #1 waits
-    // kRetryBackoffMs[0], retry #2 waits [1], and so on.
-    uint8_t n = g_retry == 0 ? 0 : uint8_t(g_retry - 1);
-    if (n >= ble::kRetries) n = uint8_t(ble::kRetries - 1);
-    const unsigned long delayMs = ble::kRetryBackoffMs[n];
-    g_backoffUntil = millis() + delayMs;
-    Serial.printf("[relay] id=%u retry %u/%u in %lums\n",
-                  (unsigned)g_msgId, (unsigned)g_retry,
-                  (unsigned)ble::kRetries, (unsigned long)delayMs);
-}
-
-// Retry the current request: re-notify the same id from fragment 0.
-void retry() {
-    g_retry++;
-    g_graceUsed = false;
-    if (!BleTransport::retryHead(g_msgId)) {
-        g_state = State::Idle;  // queue entry vanished; abandon silently
-        return;
+// Decode a base64 body. The phone chooses the encoding per response, so a
+// b64=true body must be decoded before it is treated as text. Invalid base64
+// passes through unchanged.
+String decodeBase64Body(const String &in) {
+    size_t outLen = 0;
+    mbedtls_base64_decode(nullptr, 0, &outLen,
+                          (const uint8_t *)in.c_str(), in.length());
+    if (outLen == 0) return in;
+    uint8_t *buf = (uint8_t *)malloc(outLen + 1);
+    if (buf == nullptr) return in;
+    if (mbedtls_base64_decode(buf, outLen + 1, &outLen,
+                              (const uint8_t *)in.c_str(), in.length()) != 0) {
+        free(buf);
+        return in;
     }
-    startBackoff();
+    buf[outLen] = '\0';
+    String out((const char *)buf);
+    free(buf);
+    return out;
 }
 
-// Consume the head queue entry once a terminal result is decided.
-void finish() {
-    BleTransport::dropHead();
-    g_state = State::Idle;
-    g_retry = 0;
-    g_graceUsed = false;
-    g_timeRequest = false;
-}
-
-Result terminal(uint16_t msgId, ble::RelayErr err, int status, const String &body) {
+Result terminal(uint8_t msgId, ble::ErrCode err, int status, const String &body) {
     Result r;
     r.received = true;
+    r.id = g_currentId;
     r.msgId = msgId;
     r.err = err;
     r.status = status;
@@ -141,133 +129,190 @@ Result terminal(uint16_t msgId, ble::RelayErr err, int status, const String &bod
     return r;
 }
 
+// Consume the head queue entry once a terminal outcome is decided.
+void finish() {
+    BleTransport::dropHead();
+    g_machine.finish();
+    g_rttArmed = false;
+}
+
 }  // namespace
 
 // --- request submission -----------------------------------------------------
 
-// The next message id, for callers building their own envelope. Ids wrap at
-// 65536; 0 is skipped.
-uint16_t reserveId() { return nextMsgId(); }
-
-// Queue a request payload and start the send/retry state machine. The
-// transport copies the payload. Returns false when a request is already in
-// flight or the queue is full.
-bool send(uint16_t msgId, const uint8_t *payload, size_t len) {
-    if (g_state != State::Idle) return false;
-    if (!BleTransport::enqueue(msgId, payload, len)) return false;
-    g_msgId = msgId;
-    g_timeRequest = false;
-    g_retry = 0;
-    g_graceUsed = false;
-    startSend();
-    return true;
+// A fresh id: 64 random bits as 16 lowercase hex chars. Unique across reboots
+// (esp_random), which matters because the phone caches the last 32 responses
+// by id on disk. One id per logical request; retries reuse it.
+String newId() {
+    const uint32_t hi = esp_random();
+    const uint32_t lo = esp_random();
+    char out[17];
+    relayid::formatId(((uint64_t)hi << 32) | lo, out);
+    return String(out);
 }
 
-// Queue a time-sync request. The response carries the phone's epoch seconds.
-bool requestTime() {
-    if (g_state != State::Idle) return false;
-    const uint16_t id = nextMsgId();
-    char json[48];
-    const int n = snprintf(json, sizeof(json), "{\"id\":%u,\"type\":\"time\"}",
-                           (unsigned)id);
-    if (n <= 0) return false;
-    if (!BleTransport::enqueue(id, (const uint8_t *)json, (size_t)n)) return false;
-    g_msgId = id;
-    g_timeRequest = true;
-    g_retry = 0;
-    g_graceUsed = false;
-    startSend();
-    return true;
+// Queue a request payload and start the send/retry state machine. The caller
+// built the envelope around `id` (from newId()). The transport copies the
+// payload. Envelopes over the 4096 B cap are refused locally, never sent.
+SendResult send(const String &id, const uint8_t *payload, size_t len) {
+    if (g_machine.phase != relaypolicy::Phase::Idle) return SendResult::kBusy;
+    if (len > frame::kMaxMessageBytes) {
+        Serial.printf("[relay] id=%s request too large: %u bytes\n",
+                      id.c_str(), (unsigned)len);
+        return SendResult::kTooLarge;
+    }
+    const uint8_t msgId = nextMsgId();
+    if (!BleTransport::enqueue(msgId, payload, len)) return SendResult::kBusy;
+    g_currentId = id;
+    g_currentMsgId = msgId;
+    g_rttArmed = true;
+    g_machine.begin(millis());
+    BleTransport::pump();
+    return SendResult::kOk;
 }
 
 // --- polling ----------------------------------------------------------------
 
 // Drive the state machine. Call from loop() (or from the blocking wait in
 // OpenAI::runRequest). Returns a Result with received=true when the request
-// reaches a terminal state; received=false means keep polling.
+// reaches a terminal outcome; received=false means keep polling.
 Result poll() {
     Result r;
-    if (g_state == State::Idle) return r;
+    if (g_machine.phase == relaypolicy::Phase::Idle) return r;
 
     const unsigned long now = millis();
 
-    if (g_state == State::BackOff) {
-        if (now < g_backoffUntil) return r;
-        startSend();
-    }
-
-    // Response over the reassembly cap: terminal.
-    uint16_t overflowId = 0;
-    if (BleTransport::takeOverflow(&overflowId) && overflowId == g_msgId) {
-        Serial.printf("[relay] id=%u response over %u bytes\n",
-                      (unsigned)g_msgId, (unsigned)frame::kMaxResponseBytes);
-        finish();
-        r.received = true;
-        r.tooLong = true;
-        r.msgId = g_msgId;
+    if (BleTransport::queueCount() == 0) {
+        // Queue entry vanished (should not happen while busy): abandon.
+        g_machine.finish();
         return r;
     }
 
-    // Completed response frame(s).
-    uint16_t msgId = 0;
+    // Response over the reassembly cap: terminal, matched by msgId because
+    // the overflowing message never yields a parseable JSON id.
+    uint8_t overflowId = 0;
+    if (BleTransport::takeOverflow(&overflowId) && overflowId == g_currentMsgId) {
+        Serial.printf("[relay] id=%s response over %u bytes\n",
+                      g_currentId.c_str(), (unsigned)frame::kMaxMessageBytes);
+        finish();
+        r = terminal(g_currentMsgId, ble::ErrCode::kNone, 0, String(""));
+        r.tooLong = true;
+        return r;
+    }
+
+    // The attempt deadline starts once the last request fragment went out.
+    if (!BleTransport::headSent()) {
+        BleTransport::pump();
+        return r;
+    }
+    if (g_rttArmed) {
+        g_rttArmed = false;
+        g_sentMs = now;
+    }
+
+    // Completed response message(s).
+    uint8_t msgId = 0;
     size_t len = 0;
     if (BleTransport::takeResponse(&msgId, g_respBuf, sizeof(g_respBuf), &len)) {
         PowerManager::noteActivity();
-        if (msgId == g_msgId) {
-            const Envelope env = decodeEnvelope(g_respBuf, len);
+        Envelope env = decodeEnvelope(g_respBuf, len);
 
-            // Any valid response carrying a fresh epoch updates the RTC.
-            if (env.valid && env.t > ble::kTimeMinEpoch) {
-                TimeSync::applyEpoch(env.t);
+        // Match by id; an empty id (too_large and friends) matches by msgId.
+        const bool isCurrent = env.valid &&
+            ((env.id.length() > 0 && env.id == g_currentId) ||
+             (env.id.length() == 0 && msgId == g_currentMsgId));
+
+        if (!isCurrent) {
+            // Stale response or unparseable frame: ignore. The deadline retry
+            // re-asks, and the phone can answer from its id cache.
+            if (!env.valid) {
+                Serial.printf("[relay] msgId=%u unparseable response; ignoring\n",
+                              (unsigned)msgId);
+            }
+        } else {
+            // The phone picks the body encoding; decode when it says so.
+            if (env.bodyIsB64) env.body = decodeBase64Body(env.body);
+
+            // Clock: any valid response carrying a fresh epoch updates the
+            // RTC, even one that errors (not_allowed still syncs). t is ms,
+            // stamped when the phone sent; add half the measured RTT.
+            if (env.t >= ble::kTimeMinEpochMs) {
+                const int64_t rttMs = (int64_t)now - (int64_t)g_sentMs;
+                TimeSync::applyEpochMs(env.t, rttMs);
             }
 
-            if (env.valid && env.err == ble::kRelayDeferred) {
-                // Phone accepted the request and is still working.
-                // Keep waiting; no retry consumed.
-                g_deadline = now + ble::kDeferredWaitMs;
-                return r;
-            }
-            if (env.valid && env.err == ble::kRelayOk) {
-                finish();
-                return terminal(msgId, ble::kRelayOk, env.status, env.body);
-            }
-            if (env.valid) {
-                // Terminal phone-side error (bad frame / http / internal).
-                finish();
-                return terminal(msgId, env.err, env.status, env.body);
-            }
+            switch (env.err) {
+                case ble::ErrCode::kDeferred:
+                    // Phone accepted the request and is working in the
+                    // background. Hold open; resend the same id periodically.
+                    Serial.printf("[relay] id=%s deferred\n", g_currentId.c_str());
+                    g_machine.beginDeferred(now);
+                    return r;
 
-            Serial.printf("[relay] id=%u bad response frame\n", (unsigned)msgId);
-            finish();
-            return terminal(msgId, ble::kRelayBadFrame, 0, String(""));
+                case ble::ErrCode::kTimeout:
+                case ble::ErrCode::kNetwork: {
+                    // Retryable: same id, fresh msgId, after backoff.
+                    Serial.printf("[relay] id=%s err=%s; retrying\n",
+                                  g_currentId.c_str(), ble::errName(env.err));
+                    if (g_machine.retryNow(now) == relaypolicy::Action::GiveUp) {
+                        Serial.printf("[relay] id=%s gave up after %u retries\n",
+                                      g_currentId.c_str(), (unsigned)ble::kRetries);
+                        finish();
+                        return terminal(msgId, ble::ErrCode::kTimeout, 0,
+                                        String("relay timeout"));
+                    }
+                    break;
+                }
+
+                case ble::ErrCode::kNone:
+                    // Done. HTTP errors are NOT relay errors: a 404 arrives
+                    // here with status 404 and the body holds the error JSON.
+                    finish();
+                    return terminal(msgId, ble::ErrCode::kNone, env.status, env.body);
+
+                default:
+                    // too_large / not_allowed / bad_request: terminal.
+                    Serial.printf("[relay] id=%s err=%s status=%d\n",
+                                  g_currentId.c_str(), ble::errName(env.err), env.status);
+                    finish();
+                    return terminal(msgId, env.err, env.status, env.body);
+            }
         }
-        // Stale response from an earlier request: ignore.
     }
 
-    // Deadline check.
-    if (now >= g_deadline) {
-        if (!g_graceUsed) {
-            g_graceUsed = true;
-            g_deadline = now + ble::kRelayGraceMs;
-            Serial.printf("[relay] id=%u deadline; grace %lums\n",
-                          (unsigned)g_msgId, (unsigned long)ble::kRelayGraceMs);
-        } else if (g_retry < ble::kRetries) {
-            retry();
-        } else {
-            Serial.printf("[relay] id=%u gave up after %u retries\n",
-                          (unsigned)g_msgId, (unsigned)ble::kRetries);
-            finish();
-            return terminal(g_msgId, ble::kRelayTimeout, 0, String("relay timeout"));
+    // Drive the retry/deferred timers.
+    switch (g_machine.poll(now)) {
+        case relaypolicy::Action::Retry:
+        case relaypolicy::Action::ResendDeferred: {
+            const uint8_t newMsgId = nextMsgId();
+            if (!BleTransport::restartHead(newMsgId)) {
+                g_machine.finish();  // queue entry vanished; abandon silently
+                break;
+            }
+            g_currentMsgId = newMsgId;
+            g_rttArmed = true;
+            Serial.printf("[relay] id=%s resend msgId=%u\n",
+                          g_currentId.c_str(), (unsigned)newMsgId);
+            BleTransport::pump();
+            break;
         }
+        case relaypolicy::Action::GiveUp:
+            Serial.printf("[relay] id=%s deadline; gave up after %u retries\n",
+                          g_currentId.c_str(), (unsigned)ble::kRetries);
+            finish();
+            return terminal(g_currentMsgId, ble::ErrCode::kTimeout, 0,
+                            String("relay timeout"));
+        case relaypolicy::Action::None:
+            break;
     }
 
     BleTransport::pump();  // keep notifying in case frames were dropped
     return r;
 }
 
-// True while a request is in flight (Sending or BackOff).
-bool busy() { return g_state != State::Idle; }
+// True while a request is in flight (any non-idle phase).
+bool busy() { return g_machine.phase != relaypolicy::Phase::Idle; }
 
-State state() { return g_state; }
+relaypolicy::Phase phase() { return g_machine.phase; }
 
 }  // namespace RelayClient

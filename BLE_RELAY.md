@@ -6,8 +6,10 @@ notifies requests. The phone writes responses. Both sides react to BLE
 events only. No polling. No bonding. No encryption in v1.
 
 Firmware modules: `ble_protocol.h` (constants), `frame_codec.h` (wire
-format), `ble_transport.h` (GATT server), `relay_client.h` (retry and
-timing), `power_manager.h` (power policy), `time_sync.h` (RTC sync).
+format), `relay_id.h` (id generator), `relay_policy.h` (retry/deferred
+state machine), `ble_transport.h` (GATT server), `relay_client.h`
+(request client), `power_manager.h` (power policy), `time_sync.h`
+(RTC sync).
 
 ## GATT layout
 
@@ -20,39 +22,59 @@ All UUIDs must match the iOS app exactly.
 | RESP | `6B4821BA-0660-4685-8754-58209AA8B0D5` | WRITE | phone -> ESP32 |
 | INFO | `7D0F0CCA-EF5C-4C18-B88E-14DA94063ABB` | READ | phone reads |
 
-- Advertised name: `TI84-AI`. The name and the 128-bit service UUID fit
-  in one 31-byte advertising packet.
+- The picker matches on the 128-bit service UUID in the primary
+  advertising packet; the advertised name (`TI84-AI`) is cosmetic. Both
+  fit in one 31-byte packet.
 - Address type: public. The ESP32-S3 base MAC is stable across boots, so
   the app sees a stable peer.
+- Advertising is connectable and restarts at once after a disconnect.
+  One connection at a time.
 - REQ supports notify only. The NimBLE host adds the CCCD. The ESP32
   notifies the head request only after the phone enables notifications.
 - RESP accepts writes with or without response. The ESP32 reassembles
   frames from every write.
-- INFO returns a status JSON. See "Status readings" below.
+- No bonding, no encryption: the characteristics are open, so a locked
+  iPhone never hits a pairing prompt mid-relay.
+- Local MTU preference is 517 so iOS can pick its largest value (typical
+  185/247). Everything must still work at the default 23.
 
 ## Frame format
 
-Every frame carries a 4-byte header plus a payload chunk. One frame fits
+Every frame carries a 3-byte header plus a payload chunk. One frame fits
 in one ATT payload of at most MTU - 3 bytes.
 
 | Byte | Field | Notes |
 |------|-------|-------|
-| 0-1 | msgId | uint16, little-endian. Identifies one exchange. |
-| 2 | fragIndex | uint8, 0-based fragment counter. |
-| 3 | flags | bit0 = LAST fragment of this message. |
-| 4+ | payload | Chunk bytes. Header + chunk <= MTU - 3. |
+| 0 | msgId | uint8. Identifies one message; echoed by the phone. |
+| 1 | fragIndex | uint8, 0-based fragment counter. |
+| 2 | flags | bit0 = LAST fragment of this message. |
+| 3+ | payload | Chunk bytes. Header + chunk <= MTU - 3. |
 
 Rules:
 
-- The chunk size is `MTU - 7` bytes. At MTU 255, each chunk is 248 bytes.
-- A message starts at fragIndex 0. A receiver restarts reassembly when it
-  sees fragIndex 0, even with a repeated msgId.
-- Retries reuse the same msgId and restart at fragment 0.
-- The ESP32 reassembles responses at most 4096 bytes per message. A longer
-  response ends the request with "response too long".
-- Requests have no size cap on the ESP32 side. A vision envelope is about
-  30 to 40 KB. The phone must reassemble the full request.
-- msgId values run from 1 to 65535 and wrap. 0 is never used.
+- The chunk size is `MTU - 6` bytes: 17 at MTU 23, 179 at MTU 185, 511
+  at MTU 517.
+- A message caps at 4096 assembled bytes in BOTH directions. At MTU 23 a
+  full 4096-byte message is 241 fragments, under the 256-fragment
+  ceiling.
+- msgId wraps 255 -> 0. The phone echoes it. The ESP32 never reuses a
+  msgId while that request is still deferred, so retries (and deferred
+  resends) always take a fresh msgId; responses are matched by the JSON
+  id, never the msgId.
+- Reassembly (both sides): partials are keyed by msgId. Fragment 0
+  replaces any partial for that msgId. A duplicate (lower index) is
+  ignored. A gap discards the partial - later fragments are ignored
+  until a new fragment 0. A fragment > 0 with no partial is discarded.
+  A partial older than 5 s is discarded. Overflow (> 4096) discards the
+  partial and ignores the rest.
+
+Golden vectors (from the app guide):
+
+| Input | Wire bytes |
+|-------|------------|
+| msgId 0x2A, "hello world", 4 bytes/frag | `2A 00 00 68 65 6C 6C` `2A 01 00 6F 20 77 6F` `2A 02 01 72 6C 64` |
+| msgId 0x07, empty message | `07 00 01` |
+| msgId 0xFF, 8-byte payload at 8 bytes/frag | `FF 00 01` + the 8 payload bytes |
 
 ## Message payloads
 
@@ -60,95 +82,119 @@ Payloads are JSON strings inside the frame payload.
 
 ### Request (REQ notify)
 
-An HTTP relay request:
-
 ```json
 {
-  "id": 42,
+  "v": 1,
+  "id": "0a1b2c3d4e5f6071",
   "method": "POST",
   "url": "https://openrouter.ai/api/v1/chat/completions",
   "headers": {
     "Content-Type": "application/json",
     "Authorization": "Bearer sk-or-..."
   },
-  "body": "<escaped JSON body>"
+  "body": "<escaped JSON body>",
+  "b64": false,
+  "timeoutMs": 7000
 }
 ```
 
-A time-sync request:
-
-```json
-{"id": 43, "type": "time"}
-```
-
-The ESP32 sends a time request when the phone connects and no other
-request is in flight. The phone answers it with the current epoch.
+- `id` is the idempotency key: 16 lowercase hex chars from 64 random
+  bits (`esp_random()`), unique across ESP32 reboots. The phone caches
+  the last 32 responses by id on disk, across relaunches.
+- One id per logical request. A retry of the same request reuses the id;
+  a new request gets a new id.
+- `timeoutMs` stays at or below 7000 so one round trip fits the phone's
+  7 s HTTP limit per wake.
+- The host must be on the phone's allowlist (starts empty). `*.example.com`
+  matches subdomains only, not the bare domain. A missing host answers
+  `not_allowed`.
+- Requests over 4096 bytes are refused locally by the ESP32 (never
+  sent); if one ever got through, the phone answers `too_large`.
 
 ### Response (RESP write)
 
 ```json
 {
-  "id": 42,
-  "err": 0,
+  "v": 1,
+  "id": "0a1b2c3d4e5f6071",
   "status": 200,
+  "headers": {},
   "body": "<escaped response body>",
-  "t": 1765400000
+  "b64": false,
+  "err": null,
+  "t": 1765200000000
 }
 ```
 
-- `id` echoes the request id.
-- `status` is the HTTP status the phone received. Use 0 for time
-  responses and for errors with no HTTP exchange.
-- `body` holds the HTTP body for err 0 and err 4. It holds diagnostics
-  for other codes. Keep the whole reassembled message at or below 4096
-  bytes, escaping included.
-- `t` is epoch seconds. Every response should carry it. Any value above
-  1700000000 sets the ESP32 RTC. The phone is the time source. NTP is
-  gone in BLE mode.
-- Send the response as frames with the same msgId. Set the LAST flag on
-  the final frame.
+- `id` echoes the request id. `too_large` arrives with `id: ""` and is
+  the one response matched by msgId instead.
+- `err` is ALWAYS present: a string or null. HTTP errors are NOT relay
+  errors - a 404 arrives as `err: null, status: 404`.
+- The phone picks the body encoding: always check `b64` before treating
+  `body` as text. The ESP32 decodes base64 bodies when `b64` is true.
+- `t` is Unix time in MILLISECONDS, fresh on every send including cached
+  replays. Any response whose `t` is above 1700000000000 sets the ESP32
+  RTC to `t + RTT/2` (RTT = last request fragment sent -> last response
+  fragment received). Even an errored response syncs the clock. NTP is
+  gone in BLE mode; there is no separate time request any more.
+- The whole response JSON stays at or below 4096 bytes, escaping
+  included.
 
-### err codes
+### err values
 
-| err | Name | Meaning | ESP32 reaction |
-|-----|------|---------|----------------|
-| 0 | ok | Response is complete. body holds the HTTP body. | Finish the request. |
-| 1 | deferred | The phone accepted the request and is still working. | Wait up to 60 s more. No retry used. |
-| 2 | bad frame | The phone could not parse the request. | Fail without retry. |
-| 3 | timeout | The phone gave up on its own HTTP response. | Fail without retry. |
-| 4 | http | The phone got a non-2xx HTTP status. | Fail without retry. body holds the error JSON. |
-| 5 | internal | Phone-side error: no network, TLS, and so on. | Fail without retry. |
+| err | Meaning | Cached by phone | ESP32 reaction |
+|-----|---------|-----------------|----------------|
+| `null` | Done; body holds the HTTP body or error JSON. | yes | Finish the request. |
+| `deferred` | Phone is working in the background. | yes | Hold open; resend the same id every 30 s. |
+| `too_large` | Request over 4096 B. | - | Terminal, no retry. |
+| `timeout` | Phone gave up on its HTTP call. | no | Retry same id (fresh msgId) after backoff. |
+| `network` | Phone-side network failure. | no | Retry same id (fresh msgId) after backoff. |
+| `not_allowed` | Host not on the allowlist. | - | Terminal until the allowlist changes. |
+| `bad_request` | Phone could not parse the request. | - | Terminal (firmware bug). |
 
-The ESP32 retries cover only "no response at all". Codes 2 to 5 are
-terminal.
+A duplicate id arriving while the phone still runs the first copy is
+ignored by the phone (it sends nothing), so deferred resends are cheap
+no-ops until the final result is ready.
 
 ## Timing and retry policy
 
-Constants live in `ble_protocol.h`.
+Constants live in `ble_protocol.h`; the state machine lives in
+`relay_policy.h` (pure, unit-tested).
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
-| kRelayTimeoutMs | 60000 | Wait for a response after a request starts sending. |
-| kRelayGraceMs | 3000 | One extra wait past the deadline, per attempt. |
-| kTimeWaitMs | 15000 | Deadline for a time-sync response. |
-| kDeferredWaitMs | 60000 | Wait after a deferred response. |
-| kRetries | 3 | Retries per request, same msgId. |
+| kTimeoutMs | 7000 | Request `timeoutMs`: the phone's HTTP budget. |
+| kResponseTimeoutMs | 10000 | ESP32 per-attempt deadline (timeoutMs + 3000). |
+| kDeferredResendMs | 30000 | Resend the same id while deferred. |
+| kDeferredMaxMs | 120000 | Give up after this long deferred. |
+| kRetries | 3 | Retries per request, same id, fresh msgId. |
 | kRetryBackoffMs | 1000, 5000, 15000 | Backoff before each retry. |
 | kQueueLimit | 4 | Pending requests before the queue rejects new ones. |
 
 Flow per attempt:
 
 1. The ESP32 notifies all frames of the head request.
-2. It waits 60 s (15 s for time requests) for a response.
-3. Past the deadline, it grants one 3 s grace extension.
-4. Still nothing: it retries with the same msgId after the backoff.
-5. After 3 retries it fails with "relay timeout".
+2. Once the last fragment went out, the 10 s deadline starts (it also
+   anchors the RTT measurement used for clock sync).
+3. A retryable outcome (deadline, phone `timeout`, phone `network`)
+   backs off, then re-sends the SAME id under a FRESH msgId.
+4. After 3 retries the request fails with "relay timeout".
+5. `deferred` holds the request open: the same id is resent every 30 s
+   (fresh msgId each time) until a final result arrives or 120 s pass.
 
-A deferred response resets the deadline to 60 s from now. It does not
-consume a retry. The phone can send deferred as many times as it needs.
+Back-pressure: every `notify()` return is checked. When the NimBLE mbuf
+pool is full (BLE_HS_ENOMEM) the pump stops without advancing the
+offset, so the remaining fragments go out on the next poll.
 
-The queue holds at most 4 requests. Only the head request notifies. The
-rest wait. One request runs at a time on the ESP32 side.
+## Vision path under the 4096 B request cap
+
+A full-size photo cannot fit the request cap: the envelope skeleton plus
+the camera prompt leaves roughly 2.5 KB for the base64 image. The
+snap-solve path therefore budgets the image (`OpenAI::visionImageBudget`)
+and `Camera::captureBase64Fit` walks the sensor down until the capture
+fits: configured preset -> QQVGA q10 -> QQVGA q20 -> 96x96 q20, then
+restores the configured preset. Expect small, compressed images; the
+model still reads them, fine print gets harder.
 
 ## Power policy (Mode A: stay connected)
 
@@ -157,7 +203,7 @@ The link stays up. The ESP32 never drops the phone on its own.
 Advertising:
 
 - 20 ms interval for the first 30 s after boot or disconnect. This makes
-  reconnection fast.
+  reconnection fast. Advertising restarts at once on disconnect.
 - 417.5 ms interval afterwards. This is one of Apple's listed intervals.
 
 Connection parameters (NimBLE units: interval 1.25 ms, timeout 10 ms):
@@ -168,7 +214,7 @@ Connection parameters (NimBLE units: interval 1.25 ms, timeout 10 ms):
 | Idle | 187.5 to 225 ms | 4 | 60 s | The queue is empty and the link has been quiet 5 s. |
 
 The ESP32 applies active parameters on connect, then idles when quiet.
-The phone should accept both. iOS picks the final values.
+iOS picks the final values.
 
 No light sleep yet. Measure first, add later.
 
@@ -178,17 +224,22 @@ No light sleep yet. Measure first, add later.
   header value. BLE v1 has no encryption. The key is visible to any
   central in range. Acceptable for a home and office link. Revisit if the
   device leaves the house.
-- No bonding, no pairing, no passkey in v1.
-- The phone allowlists one host for relayed HTTP: `openrouter.ai`.
+- No bonding, no pairing, no passkey in v1. The phone allowlist is the
+  only guard; do not put secrets in requests unless the link is trusted.
+- The phone allowlists the relayed HTTP hosts. It starts empty: add
+  `openrouter.ai` (and `httpbin.org` for the guide's C tests) in the app.
 
 ## Status readings
 
-Read the INFO characteristic for diagnostics:
+Read the INFO characteristic for the handshake and diagnostics:
 
 ```json
-{"st": 2, "sub": 1, "mtu": 255, "q": 0, "heap": 307200}
+{"proto":1,"fw":"1.1.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
 ```
 
+- `proto`: protocol version. The phone warns if it is not 1.
+- `fw`: firmware version, logged whole by the phone.
+- `maxMsg`: assembled-message cap (4096).
 - `st`: 0 = disconnected, 1 = connected without notify, 2 = connected
   with notify on.
 - `sub`: 1 when the phone enabled REQ notifications.
@@ -198,20 +249,20 @@ Read the INFO characteristic for diagnostics:
 
 ## iOS app checklist
 
-1. Scan for the name `TI84-AI`, or filter by the service UUID.
-2. Connect. The address is public and stable.
-3. Let iOS negotiate the MTU. Request 255 if the API allows it.
+1. Scan; the picker matches on the service UUID (name `TI84-AI`).
+2. Connect. The address is public and stable. Allow one connection.
+3. Let iOS negotiate the MTU (the ESP32 prefers 517).
 4. Discover the service. Enable notifications on REQ.
-5. Read INFO to confirm `st` = 2.
-6. React to every REQ notification. Reassemble frames per msgId. Reset on
-   fragIndex 0.
-7. For a complete request, parse the JSON. Then either answer a time
-   request or run the HTTP POST.
-8. Write response frames to RESP with the same msgId. Mark the LAST
-   fragment. Keep the message at or below 4096 bytes.
-9. Include `t` (epoch seconds) in every response.
-10. Send a deferred response (err 1) while a long HTTP call runs, if the
-    phone wants to keep the ESP32 waiting without a timeout.
+5. Read INFO to confirm `proto` = 1 and `st` = 2.
+6. React to every REQ notification. Reassemble frames per the rules
+   above (key partials by msgId, 5 s staleness, gap/dup/overflow).
+7. For a complete request, parse the JSON, check the host allowlist,
+   then run the HTTP POST within `timeoutMs`.
+8. Write response frames to RESP. Keep the message at or below 4096
+   bytes. Match by id; `too_large` echoes the msgId with `id: ""`.
+9. Include `t` (Unix ms, fresh on every send) in every response.
+10. Answer `deferred` while a long HTTP call runs in the background;
+    the ESP32 resends the same id every 30 s and ignores duplicates.
 11. No bonding or pairing needed.
 
 ## Calculator-side behavior
@@ -221,12 +272,15 @@ Read the INFO characteristic for diagnostics:
 - Command 2 (disconnect): the ESP32 drops the link and stops advertising.
 - The heartbeat line prints `ble=0/1/2` (disconnected, connected,
   subscribed) every 10 s.
-- On the connect edge, the ESP32 sends a time request when idle.
-- Snap-solve and text prompts queue a request even when the link is down.
-  The retry and timeout logic covers the gap.
+- The RTC syncs from the `t` field of any relay response; there is no
+  connect-edge time request.
+- Snap-solve captures within the vision budget (see above) and queues a
+  request even when the link is down. The retry and timeout logic covers
+  the gap.
 
 Serial log markers: `[ble] connected`, `[ble] mtu=`, `[relay] sending`,
-`[relay] done`, `[relay] retry`, `[time] RTC set`.
+`[relay] done`, `[relay] deferred`, `[relay] resend`, `[relay] retry`,
+`[time] RTC set`, `Vision step`.
 
 ## Measured numbers
 
@@ -234,9 +288,12 @@ Firmware build stats (xiao_esp32s3, huge_app partition):
 
 | Metric | Value |
 |--------|-------|
-| RAM | 24.1% (79032 B of 327680 B) |
-| Flash | 32.5% (1022101 B of 3145728 B) |
+| RAM | 25.4% (83224 B of 327680 B) |
+| Flash | 32.6% (1025921 B of 3145728 B) |
 | Free heap at idle | ~300 KB |
+
+The RAM increase over the pre-conformance build is the reassembler's
+two 4096-byte partial buffers (8 KB BSS).
 
 Power and latency, fill in after the test run:
 
@@ -250,15 +307,26 @@ Power and latency, fill in after the test run:
 
 ## Test procedure
 
+Unit tests (native): `pio test -e native` runs the A-suite - golden
+vectors, codec boundaries, every reassembly rule, the id generator, err
+strings, the retry/deferred state machine, and clock-from-`t` math.
+
+Board tests (B): flash and connect a test central (nRF Connect or a
+Python `bleak` script on the Mac). Verify INFO `proto`/`st`, the MTU,
+notify back-pressure at a small MTU, advertising restart at once after
+disconnect, and the golden vectors on the wire.
+
+End-to-end tests (C, real app):
+
 1. Flash: `pio run -e xiao_esp32s3 -t upload`.
-2. Capture serial with the termios script on `/dev/cu.usbmodem1101` at
-   115200 baud.
+2. Capture serial with the termios script on the board's
+   `/dev/cu.usbmodem*` at 115200 baud.
 3. On the phone: scan, connect to `TI84-AI`, enable REQ notifications.
-   Confirm INFO shows `st` = 2 and a negotiated MTU.
-4. Send a manual time response. Check the serial log for
-   `[time] RTC set`.
+   Confirm INFO shows `proto` = 1, `st` = 2, and a negotiated MTU.
+4. Add `httpbin.org` (and `openrouter.ai`) to the phone allowlist.
 5. On the calculator: run `Send({1})` to link. Expect "CONNECTED".
-6. Send a text prompt. Expect an answer within the relay timeout.
-7. Run snap-solve. Expect the vision answer. Watch the heap in INFO.
+6. Send a text prompt. Expect an answer and a `[time] RTC set` line.
+7. Run snap-solve. Watch the `Vision step` lines for the downscale
+   ladder and check the heap in INFO afterwards.
 8. Disconnect the phone mid-test, then reconnect. Confirm the fast
    advertising window and a clean reconnect.
