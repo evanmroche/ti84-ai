@@ -14,6 +14,7 @@
 // No light sleep yet: measure first, add later (per the BLE plan).
 
 #include <Arduino.h>
+#include <esp_sleep.h>
 #include "ble_protocol.h"
 
 namespace PowerManager {
@@ -69,6 +70,42 @@ ConnParams activeParams() {
 // Advertising interval in 0.625 ms units for the current window.
 uint16_t advInterval() {
     return fastWindowOpen() ? ble::kAdvIntervalFast : ble::kAdvIntervalSlow;
+}
+
+// --- battery power policy ----------------------------------------------------
+//
+// The XIAO ESP32S3 Sense draws roughly 5 mA in light sleep (the camera LDOs
+// stay powered and set the floor) versus roughly 30-40 mA awake at 240 MHz.
+// These knobs trade responsiveness for current. Flip kLightSleepEnabled off
+// if the board misbehaves asleep; the rest stands.
+
+// CPU frequency in MHz. 80 MHz cuts active current. BLE, CBL2, and the
+// camera XCLK (LEDC-driven) do not depend on the CPU clock.
+constexpr uint32_t kCpuMhz = 80;
+
+// Light-sleep between loop polls. The timer wake keeps the loop and the BLE
+// stack responsive. Verified on the board: the heartbeat must stay ble=2
+// for 30+ minutes of idle link.
+//
+// TEMPORARILY OFF: with it on, the board reset within ~8 s of boot (before
+// the first heartbeat), twice in a row. Bisecting against kCpuMhz next.
+constexpr bool kLightSleepEnabled = false;
+constexpr unsigned long kLightSleepWakeMs = 20;
+
+// True when the caller reports nothing in flight and the loop may sleep.
+inline bool sleepAllowed(bool idle) {
+    return kLightSleepEnabled && idle;
+}
+
+// Sleep until the next wake, then return. Falls back to delay() when light
+// sleep is disabled. Loop task only.
+inline void microSleep() {
+    if (!kLightSleepEnabled) {
+        delay(5);
+        return;
+    }
+    esp_sleep_enable_timer_wakeup((uint64_t)kLightSleepWakeMs * 1000ULL);
+    esp_light_sleep_start();
 }
 
 } // namespace PowerManager

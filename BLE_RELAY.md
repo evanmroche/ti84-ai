@@ -216,7 +216,28 @@ Connection parameters (NimBLE units: interval 1.25 ms, timeout 10 ms):
 The ESP32 applies active parameters on connect, then idles when quiet.
 iOS picks the final values.
 
-No light sleep yet. Measure first, add later.
+Battery policy (compile-time knobs in `power_manager.h`, `camera.h`, and
+`ble_protocol.h`):
+
+- CPU: 80 MHz (`PowerManager::kCpuMhz`). BLE, CBL2, and the camera XCLK
+  (LEDC-driven) do not depend on the CPU clock.
+- Light sleep: implemented but **disabled** (`kLightSleepEnabled = false`).
+  With it on, the board reset ~6 s after boot, before the first heartbeat:
+  an ESP32-S3 light-sleep entry/exit hang that the RTC WDT resets
+  (esp-idf#19355, IDFGH-18606), possibly compounded by the native USB CDC
+  interaction (arduino-esp32#6581). The reset-reason boot line should say
+  4/5 (WDT). Flip the flag to retry on a newer core.
+- Camera: deinit 60 s after the last capture (`kCameraSleepMs`). PWDN is
+  unwired on the XIAO Sense, so sleep is a full deinit. The next capture
+  re-inits (about 0.5 s) and re-applies the configured preset. The debug
+  server gates it off.
+- Advertising: stops 5 min after an unlink (`kAdvStopMs`). The calculator
+  CONNECT command restarts it via ensureAdvertising().
+
+Seeed specifies roughly 5 mA in light sleep for the Sense board, because
+the camera LDOs stay powered. Awake current at 240 MHz is roughly
+30-40 mA. The board has no battery ADC pin; add a 2x 200k divider from
+BAT+ to A0 for voltage telemetry.
 
 ## Security notes
 

@@ -124,11 +124,13 @@ String getModel() {
     return savedModel.length() > 0 ? savedModel : String(DEFAULT_MODEL);
 }
 String getEapIdentity() { return savedEapIdentity; }
+bool hasApiKey() { return savedAPIKey.length() > 0; }
 bool isEnterprise() { return savedEapIdentity.length() > 0; }
 bool hasCredentials() { return savedSSID.length() > 0 && savedAPIKey.length() > 0; }
 bool isDebugApEnabled() { return savedDebugApEnabled; }
 uint8_t cameraQualityProfile() { return savedCameraProfile; }
 bool photoRecapEnabled() { return savedPhotoRecapEnabled; }
+bool debugServerRunning() { return debugServerStarted; }
 
 void stopConfigPortal() {
     if (!portalActive) return;

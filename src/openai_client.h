@@ -307,12 +307,18 @@ RequestResult runRequest(const String &body, const String &apiKey) {
 
     // Block until the phone delivers a terminal outcome. The relay state
     // machine (retries, deferred resends, clock sync) runs inside these polls.
+    // Light-sleep between polls once the request is fully sent; keep polling
+    // fast while frames are still streaming.
     RelayClient::Result r;
     for (;;) {
         BleTransport::poll();
         r = RelayClient::poll();
         if (r.received) break;
-        delay(5);
+        if (PowerManager::sleepAllowed(BleTransport::headSent())) {
+            PowerManager::microSleep();
+        } else {
+            delay(5);
+        }
     }
 
     Serial.printf("[relay] done id=%s msgId=%u err=%s status=%d bodyLen=%u tooLong=%d\n",

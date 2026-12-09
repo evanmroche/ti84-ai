@@ -123,6 +123,11 @@ constexpr unsigned long kAdvFastWindowMs   = 30000;
 constexpr uint16_t      kAdvIntervalFast   = 32;     // 32 * 0.625 ms = 20 ms
 constexpr uint16_t      kAdvIntervalSlow   = 668;    // 668 * 0.625 ms = 417.5 ms
 
+// Unlinked advertising timeout: stop advertising after this long with no
+// central connected, to save battery. The calculator CONNECT command
+// restarts advertising via ensureAdvertising().
+constexpr unsigned long kAdvStopMs = 300000;  // 5 min
+
 // Connection parameters (NimBLE units: interval 1.25 ms, timeout 10 ms).
 // Idle: long intervals + slave latency to save power.
 // Active: tight intervals while a request/response is in flight.

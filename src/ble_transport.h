@@ -75,6 +75,7 @@ bool g_overflow = false;
 bool g_advEnabled = false;
 uint16_t g_appliedAdvInterval = 0;
 int8_t g_connParamsApplied = -1;  // -1 none, 0 active, 1 idle
+unsigned long g_advStopMs = 0;    // advertising ends here if still unlinked
 
 // Request queue. Owned by the loop task (enqueue/pump/dropHead/restartHead).
 std::vector<QueueEntry> g_queue;
@@ -122,6 +123,7 @@ void restartAdvertising() {
     setAdvInterval(PowerManager::advInterval());
     portENTER_CRITICAL(&g_lock);
     g_advEnabled = true;
+    g_advStopMs = millis() + ble::kAdvStopMs;
     portEXIT_CRITICAL(&g_lock);
 }
 
@@ -481,16 +483,30 @@ void ensureAdvertising() {
     restartAdvertising();
 }
 
-// Advertising interval window: switch fast -> slow once the window closes.
-// Loop task only. Call from loop().
+// Advertising interval window: switch fast -> slow once the window closes,
+// and stop entirely once the unlinked timeout expires. Loop task only.
+// Call from loop().
 void pollAdvertising() {
     portENTER_CRITICAL(&g_lock);
     const bool conn = g_connected;
     const bool enabled = g_advEnabled;
     const uint16_t applied = g_appliedAdvInterval;
+    const unsigned long stopMs = g_advStopMs;
     portEXIT_CRITICAL(&g_lock);
 
     if (!enabled || conn || applied == 0) return;
+
+    // Unlinked for too long: stop advertising to save battery. The
+    // calculator CONNECT command restarts it via ensureAdvertising().
+    if (millis() >= stopMs) {
+        portENTER_CRITICAL(&g_lock);
+        g_advEnabled = false;
+        portEXIT_CRITICAL(&g_lock);
+        if (g_adv != nullptr) g_adv->stop();
+        Serial.println("[ble] advertising stopped (unlinked timeout)");
+        return;
+    }
+
     const uint16_t want = PowerManager::advInterval();
     if (want != applied) setAdvInterval(want);
 }

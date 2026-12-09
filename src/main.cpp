@@ -656,8 +656,15 @@ int onRequest(uint8_t type, enum Endpoint model, int *headerLen, int *dataLen, d
 
 void setup() {
     Serial.begin(115200);
+    // Battery power: run the CPU at 80 MHz (PowerManager policy). BLE,
+    // CBL2, and the camera XCLK do not depend on the CPU clock.
+    setCpuFrequencyMhz(PowerManager::kCpuMhz);
     delay(3000);
     Serial.println("\n=== TI-84 AI Firmware ===");
+    Serial.printf("CPU: %lu MHz\n", (unsigned long)ESP.getCpuFreqMHz());
+    // Reset reason diagnostics: 4 = task WDT, 5 = WDT, 7 = brownout,
+    // 13 = CPU lockup. A light-sleep entry hang shows up as a WDT reset.
+    Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
     Serial.printf("PIN_TIP=%d, PIN_RING=%d\n", PIN_TIP, PIN_RING);
     Serial.flush();
 
@@ -672,11 +679,14 @@ void setup() {
     cbl.resetLines();
     cbl.setupCallbacks(header, data, kMaxDataLen, onReceived, onRequest);
 
-    if (!WifiManager::hasCredentials()) {
-        Serial.println("No credentials. Starting config portal...");
+    // Battery: the portal keeps a WiFi AP radio up. Start it only when the
+    // board has no API key yet (first boot). The calculator CONFIG command
+    // opens the portal on demand otherwise.
+    if (!WifiManager::hasApiKey()) {
+        Serial.println("No API key. Starting config portal...");
         WifiManager::startConfigPortal();
     } else {
-        Serial.println("Credentials loaded. Use calculator CONNECT to join WiFi.");
+        Serial.println("API key loaded. BLE mode; CONFIG opens the portal.");
     }
 
     Serial.println("Ready. Waiting for calculator...");
@@ -726,5 +736,14 @@ void loop() {
     if (startConfigFlag && !responseReady) {
         startConfigFlag = false;
         WifiManager::startConfigPortal();
+    }
+
+    // Battery: deinit the camera after idle (unless the debug server might
+    // use it), then light-sleep between polls when nothing is in flight.
+    Camera::sleepIfIdle(now, !WifiManager::debugServerRunning());
+    const bool idleNow = !RelayClient::busy() && !connectBlePending &&
+                         !sendProgramFlag && !startConfigFlag;
+    if (PowerManager::sleepAllowed(idleNow)) {
+        PowerManager::microSleep();
     }
 }

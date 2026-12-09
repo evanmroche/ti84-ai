@@ -18,6 +18,12 @@ static framesize_t configuredFrameSize = CAM_FRAMESIZE;
 static int configuredJpegQuality = CAM_JPEG_QUALITY;
 static uint8_t configuredProfile = CAM_PROFILE_DEFAULT;
 
+// Deinit the camera after this much idle. PWDN is not wired on the XIAO
+// Sense, so sleep means a full deinit. The next capture re-inits (about
+// 0.5 s) and re-applies the configured preset. The stored last JPEG is kept
+// for the debug page.
+constexpr unsigned long kCameraSleepMs = 60000;
+
 static uint8_t *allocBuffer(size_t len) {
     uint8_t *buffer = static_cast<uint8_t *>(ps_malloc(len));
     return buffer ? buffer : static_cast<uint8_t *>(malloc(len));
@@ -294,6 +300,7 @@ bool capturePreviewJpeg(uint8_t **outBuf, size_t *outLen) {
     memcpy(copy, fb->buf, fb->len);
     *outBuf = copy;
     *outLen = fb->len;
+    lastCaptureMs = millis();
     esp_camera_fb_return(fb);
     return true;
 }
@@ -305,5 +312,23 @@ uint16_t lastCaptureHeight() { return lastJpegHeight; }
 unsigned long lastCaptureTime() { return lastCaptureMs; }
 bool hasLastCapture() { return lastJpeg != nullptr && lastJpegLen > 0; }
 uint8_t qualityProfile() { return configuredProfile; }
+bool isInitialized() { return initialized; }
+
+// Sleep the camera: full deinit. Frees the frame buffers and stops XCLK.
+// Loop task only.
+void sleep() {
+    if (!initialized) return;
+    if (esp_camera_deinit() == ESP_OK) {
+        initialized = false;
+        Serial.println("Camera deinit (idle sleep)");
+    }
+}
+
+// Deinit after kCameraSleepMs without a capture. The allow flag gates it off
+// while the debug server might use the camera. Loop task only.
+void sleepIfIdle(unsigned long nowMs, bool allow) {
+    if (!initialized || !allow) return;
+    if (nowMs - lastCaptureMs > kCameraSleepMs) sleep();
+}
 
 }  // namespace Camera
