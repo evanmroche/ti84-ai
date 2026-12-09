@@ -6,8 +6,8 @@
 #include "ble_protocol.h"
 #include "ble_transport.h"
 #include "config.h"
+#include "credentials.h"
 #include "relay_client.h"
-#include "wifi_manager.h"
 
 namespace OpenAI {
 
@@ -88,7 +88,7 @@ bool shouldUseHistory(const RequestOptions &options) {
 
 String buildVisionInstructions() {
     String instructions = CAMERA_PROMPT;
-    if (WifiManager::photoRecapEnabled()) {
+    if (Credentials::photoRecapEnabled()) {
         instructions += CAMERA_RECAP_SUFFIX;
     }
     return instructions;
@@ -99,8 +99,8 @@ String buildVisionInstructions() {
 // the image fits this budget.
 size_t visionImageBudgetFor(const String &instructions, const String &prompt) {
     const size_t fixed = kVisionEnvelopeOverhead +
-                         WifiManager::getAPIKey().length() +
-                         WifiManager::getModel().length() +
+                         Credentials::getAPIKey().length() +
+                         Credentials::getModel().length() +
                          instructions.length() + prompt.length();
     return fixed < kMaxRequestBytes ? kMaxRequestBytes - fixed : 0;
 }
@@ -112,7 +112,7 @@ void addTextMessage(JsonArray messages, const char *role, const String &text) {
 }
 
 String buildTextRequestBody(const RequestOptions &options) {
-    const String model = WifiManager::getModel();
+    const String model = Credentials::getModel();
     const size_t capacity =
         1536 + options.instructions.length() + options.userMessage.length() +
         historyUser.length() + historyAssistant.length();
@@ -141,7 +141,7 @@ String buildVisionRequestBody(const RequestOptions &options) {
     // ArduinoJson would duplicate a very large base64 string in RAM, which makes
     // TLS uploads noticeably less reliable on the ESP32. The text-only path can
     // use ArduinoJson safely because those payloads stay small.
-    const String model = WifiManager::getModel();
+    const String model = Credentials::getModel();
     const String prompt = options.userMessage.length() > 0
         ? options.userMessage
         : String(kDefaultVisionPrompt);
@@ -366,7 +366,7 @@ String chat(const String &userMessage,
             const String &imageBase64 = "",
             bool includeHistory = false,
             bool updateTextHistory = false) {
-    const String apiKey = WifiManager::getAPIKey();
+    const String apiKey = Credentials::getAPIKey();
     if (apiKey.length() == 0) {
         return "Error: No API key configured";
     }

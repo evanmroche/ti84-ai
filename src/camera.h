@@ -9,10 +9,6 @@
 namespace Camera {
 
 static bool initialized = false;
-static uint8_t *lastJpeg = nullptr;
-static size_t lastJpegLen = 0;
-static uint16_t lastJpegWidth = 0;
-static uint16_t lastJpegHeight = 0;
 static unsigned long lastCaptureMs = 0;
 static framesize_t configuredFrameSize = CAM_FRAMESIZE;
 static int configuredJpegQuality = CAM_JPEG_QUALITY;
@@ -20,8 +16,7 @@ static uint8_t configuredProfile = CAM_PROFILE_DEFAULT;
 
 // Deinit the camera after this much idle. PWDN is not wired on the XIAO
 // Sense, so sleep means a full deinit. The next capture re-inits (about
-// 0.5 s) and re-applies the configured preset. The stored last JPEG is kept
-// for the debug page.
+// 0.5 s) and re-applies the configured preset.
 constexpr unsigned long kCameraSleepMs = 60000;
 
 static uint8_t *allocBuffer(size_t len) {
@@ -45,38 +40,6 @@ static uint8_t resolveQualityProfile(uint8_t profile, framesize_t *frameSize, in
             *jpegQuality = CAM_JPEG_QUALITY;
             return CAM_PROFILE_BALANCED;
     }
-}
-
-static void clearLastCapture() {
-    if (lastJpeg) {
-        free(lastJpeg);
-        lastJpeg = nullptr;
-    }
-    lastJpegLen = 0;
-    lastJpegWidth = 0;
-    lastJpegHeight = 0;
-    lastCaptureMs = 0;
-}
-
-static bool storeLastCapture(camera_fb_t *fb) {
-    if (!fb || !fb->buf || fb->len == 0) return false;
-
-    uint8_t *copy = allocBuffer(fb->len);
-    if (!copy) {
-        Serial.println("JPEG copy malloc failed");
-        return false;
-    }
-
-    memcpy(copy, fb->buf, fb->len);
-    clearLastCapture();
-    lastJpeg = copy;
-    lastJpegLen = fb->len;
-    lastJpegWidth = fb->width;
-    lastJpegHeight = fb->height;
-    lastCaptureMs = millis();
-    Serial.printf("Stored last JPEG: %u bytes (%ux%u)\n",
-                  (unsigned)lastJpegLen, lastJpegWidth, lastJpegHeight);
-    return true;
 }
 
 bool init() {
@@ -209,6 +172,7 @@ camera_fb_t* capture() {
         Serial.println("Camera capture failed");
         return nullptr;
     }
+    lastCaptureMs = millis();
     Serial.printf("Captured %u bytes JPEG (%dx%d)\n", fb->len, fb->width, fb->height);
     return fb;
 }
@@ -216,8 +180,6 @@ camera_fb_t* capture() {
 String captureBase64() {
     camera_fb_t *fb = capture();
     if (!fb) return "";
-
-    storeLastCapture(fb);
 
     size_t olen = 0;
     mbedtls_base64_encode(NULL, 0, &olen, fb->buf, fb->len);
@@ -284,36 +246,6 @@ String captureBase64Fit(size_t maxB64Bytes) {
     return result;
 }
 
-bool capturePreviewJpeg(uint8_t **outBuf, size_t *outLen) {
-    if (!outBuf || !outLen) return false;
-
-    camera_fb_t *fb = capture();
-    if (!fb) return false;
-
-    uint8_t *copy = allocBuffer(fb->len);
-    if (!copy) {
-        Serial.println("Preview JPEG malloc failed");
-        esp_camera_fb_return(fb);
-        return false;
-    }
-
-    memcpy(copy, fb->buf, fb->len);
-    *outBuf = copy;
-    *outLen = fb->len;
-    lastCaptureMs = millis();
-    esp_camera_fb_return(fb);
-    return true;
-}
-
-const uint8_t *lastCaptureData() { return lastJpeg; }
-size_t lastCaptureSize() { return lastJpegLen; }
-uint16_t lastCaptureWidth() { return lastJpegWidth; }
-uint16_t lastCaptureHeight() { return lastJpegHeight; }
-unsigned long lastCaptureTime() { return lastCaptureMs; }
-bool hasLastCapture() { return lastJpeg != nullptr && lastJpegLen > 0; }
-uint8_t qualityProfile() { return configuredProfile; }
-bool isInitialized() { return initialized; }
-
 // Sleep the camera: full deinit. Frees the frame buffers and stops XCLK.
 // Loop task only.
 void sleep() {
@@ -324,10 +256,9 @@ void sleep() {
     }
 }
 
-// Deinit after kCameraSleepMs without a capture. The allow flag gates it off
-// while the debug server might use the camera. Loop task only.
-void sleepIfIdle(unsigned long nowMs, bool allow) {
-    if (!initialized || !allow) return;
+// Deinit after kCameraSleepMs without a capture. Loop task only.
+void sleepIfIdle(unsigned long nowMs) {
+    if (!initialized) return;
     if (nowMs - lastCaptureMs > kCameraSleepMs) sleep();
 }
 

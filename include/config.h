@@ -29,27 +29,12 @@
 #define DEFAULT_MODEL "deepseek/deepseek-v4.1-flash-1017"
 #define OPENAI_REASONING_EFFORT  "low"
 
-// WiFi AP portals
-// Keep these TI-friendly so the calculator can display them cleanly.
-#define AP_SSID        "S9 Hotspot"
-#define AP_PASS        "12345678"
-#define AP_IP          IPAddress(192, 168, 4, 1)
-
-#define DEBUG_AP_SSID  "iPhone 15 Pro Max"
-#define DEBUG_AP_PASS  "12345678"
-#define DEBUG_AP_IP    IPAddress(192, 168, 8, 1)
-
 // NVS storage keys
 #define NVS_NAMESPACE  "ti84cfg"
-#define NVS_KEY_SSID   "wifi_ssid"
-#define NVS_KEY_PASS   "wifi_pass"
 #define NVS_KEY_APIKEY "api_key"
 #define NVS_KEY_MODEL  "model"
-#define NVS_KEY_DEBUGAP "debug_ap"
 #define NVS_KEY_CAMPROF "cam_prof"
-#define NVS_KEY_EAP_IDENTITY "eap_id"
 #define NVS_KEY_PHOTORECAP "photo_recap"
-#define DEFAULT_DEBUG_AP_ENABLED true
 #define DEFAULT_PHOTO_RECAP_ENABLED false
 
 static inline uint8_t normalizeCameraProfileValue(uint8_t profile) {

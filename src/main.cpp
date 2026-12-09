@@ -6,10 +6,10 @@
 #include "ble_transport.h"
 #include "camera.h"
 #include "config.h"
+#include "credentials.h"
 #include "openai_client.h"
 #include "program_data.h"
 #include "relay_client.h"
-#include "wifi_manager.h"
 
 namespace {
 
@@ -39,7 +39,6 @@ enum class PendingTextCommand : uint8_t {
 enum CommandId : long {
     kCommandConnect = 1,
     kCommandDisconnect = 2,
-    kCommandConfigure = 3,
     kCommandAskFresh = 4,
     kCommandSnapSolve = 5,
     kCommandScrollDown = 6,
@@ -55,7 +54,6 @@ uint8_t data[kMaxDataLen];
 bool unlocked = false;
 bool unlockArmed = false;
 bool sendProgramFlag = false;
-bool startConfigFlag = false;
 PendingTextCommand pendingTextCommand = PendingTextCommand::None;
 unsigned long lastHeartbeat = 0;
 unsigned long sendProgramAt = 0;
@@ -460,9 +458,98 @@ void cmdDisconnect() {
     queueResponse("DISCONNECTED");
 }
 
-void cmdConfigure() {
-    queueResponse("AP STARTING...");
-    startConfigFlag = true;
+// --- Serial console provisioning --------------------------------------------
+// Replaces the old WiFi config portal: one line per command on USB CDC.
+//   key <value>    save the OpenRouter API key
+//   model <id>     save the OpenRouter model id
+//   camprof <n>    0=Fast VGA, 1=Balanced SXGA, 2=Sharp UXGA (applied live)
+//   recap <0|1>    repeat the image text before the answer
+//   status         print stored settings and link state
+//   help           list the commands
+constexpr size_t kConsoleLineMax = 256;
+char consoleLine[kConsoleLineMax];
+size_t consoleLen = 0;
+
+String consoleTrim(const String &value) {
+    int end = value.length();
+    while (end > 0 && (value[end - 1] == ' ' || value[end - 1] == '\t')) end--;
+    return value.substring(0, end);
+}
+
+void runConsoleCommand(const char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    const char *split = line;
+    while (*split != '\0' && *split != ' ' && *split != '\t') split++;
+    String cmd(line, split - line);
+    while (*split == ' ' || *split == '\t') split++;
+    const String rest = consoleTrim(String(split));
+    cmd.toLowerCase();
+
+    if (cmd == "key") {
+        if (rest.length() == 0) {
+            Serial.println("usage: key <openrouter-key>");
+            return;
+        }
+        Credentials::setApiKey(rest);
+        Serial.printf("OK apikey_len=%d\n", (int)Credentials::getAPIKey().length());
+    } else if (cmd == "model") {
+        if (rest.length() == 0) {
+            Serial.println("usage: model <model-id>");
+            return;
+        }
+        Credentials::setModel(rest);
+        Serial.printf("OK model='%s'\n", Credentials::getModel().c_str());
+    } else if (cmd == "camprof") {
+        const long p = rest.length() > 0 ? rest.toInt() : -1;
+        if (p < 0 || p > 2) {
+            Serial.println("usage: camprof <0=VGA|1=SXGA|2=UXGA>");
+            return;
+        }
+        Credentials::setCameraProfile((uint8_t)p);
+        Camera::applyQualityProfile((uint8_t)p);  // live apply, no reboot
+        Serial.printf("OK camprof=%d\n", (int)p);
+    } else if (cmd == "recap") {
+        const long v = rest.length() > 0 ? rest.toInt() : -1;
+        if (v != 0 && v != 1) {
+            Serial.println("usage: recap <0|1>");
+            return;
+        }
+        Credentials::setPhotoRecapEnabled(v == 1);
+        Serial.printf("OK recap=%d\n", (int)v);
+    } else if (cmd == "status") {
+        Serial.printf("status: apikey_len=%d model='%s' camprof=%u recap=%d ble=%d heap=%u\n",
+                      (int)Credentials::getAPIKey().length(),
+                      Credentials::getModel().c_str(),
+                      (unsigned)Credentials::cameraQualityProfile(),
+                      (int)Credentials::photoRecapEnabled(),
+                      BleTransport::connected() ? (BleTransport::subscribed() ? 2 : 1) : 0,
+                      (unsigned)ESP.getFreeHeap());
+    } else if (cmd == "help") {
+        Serial.println("commands:");
+        Serial.println("  key <value>    save the OpenRouter API key");
+        Serial.println("  model <id>     save the OpenRouter model id");
+        Serial.println("  camprof <n>    0=Fast VGA, 1=Balanced SXGA, 2=Sharp UXGA");
+        Serial.println("  recap <0|1>    repeat image text before the answer");
+        Serial.println("  status         print settings and link state");
+    } else {
+        Serial.printf("unknown command '%s'; try help\n", cmd.c_str());
+    }
+}
+
+void pollConsole() {
+    while (Serial.available() > 0) {
+        const char c = static_cast<char>(Serial.read());
+        if (c == '\n' || c == '\r') {
+            if (consoleLen > 0) {
+                consoleLine[consoleLen] = '\0';
+                runConsoleCommand(consoleLine);
+                consoleLen = 0;
+            }
+        } else if (consoleLen + 1 < kConsoleLineMax) {
+            consoleLine[consoleLen++] = c;
+        }
+        // Overlong lines truncate at kConsoleLineMax - 1.
+    }
 }
 
 void cmdSnapSolve() {
@@ -527,9 +614,6 @@ void dispatchUnlockedCommand(long value) {
             break;
         case kCommandDisconnect:
             cmdDisconnect();
-            break;
-        case kCommandConfigure:
-            cmdConfigure();
             break;
         case kCommandAskFresh:
             armPendingTextCommand(PendingTextCommand::AskFresh);
@@ -669,9 +753,9 @@ void setup() {
     Serial.flush();
 
     Serial.println("Loading credentials...");
-    WifiManager::loadCredentials();
-    Camera::applyQualityProfile(WifiManager::cameraQualityProfile());
-    Serial.println("Camera init deferred until first photo/debug use.");
+    Credentials::load();
+    Camera::applyQualityProfile(Credentials::cameraQualityProfile());
+    Serial.println("Camera init deferred until first photo.");
 
     BleTransport::begin();
 
@@ -679,14 +763,12 @@ void setup() {
     cbl.resetLines();
     cbl.setupCallbacks(header, data, kMaxDataLen, onReceived, onRequest);
 
-    // Battery: the portal keeps a WiFi AP radio up. Start it only when the
-    // board has no API key yet (first boot). The calculator CONFIG command
-    // opens the portal on demand otherwise.
-    if (!WifiManager::hasApiKey()) {
-        Serial.println("No API key. Starting config portal...");
-        WifiManager::startConfigPortal();
+    // Battery: no WiFi AP and no portal at all. A board without an API key
+    // is provisioned once over the serial console (key <value>, see help).
+    if (!Credentials::hasApiKey()) {
+        Serial.println("No API key stored. Provision over serial: key <value> (help).");
     } else {
-        Serial.println("API key loaded. BLE mode; CONFIG opens the portal.");
+        Serial.println("API key loaded. BLE relay mode.");
     }
 
     Serial.println("Ready. Waiting for calculator...");
@@ -694,6 +776,7 @@ void setup() {
 
 void loop() {
     cbl.eventLoopTick(true);
+    pollConsole();
 
     // Keep the transport pumping outside blocking calls: advertising policy,
     // connection params, and the request queue.
@@ -715,8 +798,6 @@ void loop() {
                       connectBlePending ? 1 : 0);
     }
 
-    WifiManager::handleConfigPortal();
-
     if (connectBlePending) {
         if (BleTransport::connected()) {
             connectBlePending = false;
@@ -733,16 +814,11 @@ void loop() {
         sendProgramVariable();
     }
 
-    if (startConfigFlag && !responseReady) {
-        startConfigFlag = false;
-        WifiManager::startConfigPortal();
-    }
-
-    // Battery: deinit the camera after idle (unless the debug server might
-    // use it), then light-sleep between polls when nothing is in flight.
-    Camera::sleepIfIdle(now, !WifiManager::debugServerRunning());
+    // Battery: deinit the camera after idle, then light-sleep between polls
+    // when nothing is in flight.
+    Camera::sleepIfIdle(now);
     const bool idleNow = !RelayClient::busy() && !connectBlePending &&
-                         !sendProgramFlag && !startConfigFlag;
+                         !sendProgramFlag;
     if (PowerManager::sleepAllowed(idleNow)) {
         PowerManager::microSleep();
     }

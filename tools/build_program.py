@@ -459,7 +459,6 @@ Disp "  SETTINGS"
 Disp ""
 Disp "1:CONNECT"
 Disp "2:DISCONNECT"
-Disp "3:CONFIGURE"
 Disp "CLEAR: BACK"
 Disp ""
 0->K
@@ -498,19 +497,6 @@ If Str0="READY"
 Goto K
 Goto U
 End
-If K=94
-Then
-"ZZWAITZZ"->Str0
-Send({P})
-Send({3})
-Lbl H
-Get(Str0)
-If Str0="ZZWAITZZ"
-Goto H
-If Str0="READY"
-Goto H
-Goto G
-End
 Goto S
 Lbl U
 ClrHome
@@ -526,25 +512,6 @@ Goto S
 If K=101
 Goto S
 Goto U
-Lbl G
-ClrHome
-Output(1,1,"CONNECT PHONE TO")
-Output(2,1,"WIFI: S9 HOTSPOT")
-Output(3,1,"PASS: 12345678")
-Output(4,1,"                ")
-Output(5,1,"OPEN BROWSER:")
-Output(6,1,"192.168.4.1")
-Output(7,1,"                ")
-Output(8,1,"CLEAR: BACK")
-0->K
-Repeat K
-getKey->K
-End
-If K=45
-Goto S
-If K=101
-Goto S
-Goto G
 """
 
 

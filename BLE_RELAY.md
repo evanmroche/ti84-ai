@@ -229,8 +229,7 @@ Battery policy (compile-time knobs in `power_manager.h`, `camera.h`, and
   4/5 (WDT). Flip the flag to retry on a newer core.
 - Camera: deinit 60 s after the last capture (`kCameraSleepMs`). PWDN is
   unwired on the XIAO Sense, so sleep is a full deinit. The next capture
-  re-inits (about 0.5 s) and re-applies the configured preset. The debug
-  server gates it off.
+  re-inits (about 0.5 s) and re-applies the configured preset.
 - Advertising: stops 5 min after an unlink (`kAdvStopMs`). The calculator
   CONNECT command restarts it via ensureAdvertising().
 
@@ -255,7 +254,7 @@ BAT+ to A0 for voltage telemetry.
 Read the INFO characteristic for the handshake and diagnostics:
 
 ```json
-{"proto":1,"fw":"1.1.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
+{"proto":1,"fw":"1.2.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
 ```
 
 - `proto`: protocol version. The phone warns if it is not 1.

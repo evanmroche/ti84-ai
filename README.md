@@ -4,14 +4,15 @@ Custom firmware for a modded TI-84 Plus with an internal Seeed Studio XIAO ESP32
 
 ## Features
 
-- Send typed prompts to a vision-capable OpenAI model from the calculator
+- Send typed prompts to a vision-capable model from the calculator, relayed over BLE by the iPhone app
 - Reply to continue a conversation with context from previous messages
 - Take a photo and have it solved automatically
-- Web config portal for WiFi, API key, camera quality, and debug AP settings
+- BLE relay with retries, deferred resends, and RTC sync from the phone's clock
+- USB serial console for provisioning: API key, model, camera quality, photo recap
 - Three camera quality profiles: Fast (VGA), Balanced (SXGA), Sharp (UXGA)
 - Settings stored in ESP32 flash (NVS) and persist across reboots
 - One-command program install via `Send({1})` with automatic retry
-- Auto-reconnect and DNS recovery for flaky WiFi
+- Advertising restarts at once after a disconnect, so the app relinks fast
 
 ## Hardware
 
@@ -128,21 +129,20 @@ Once the ESP32 is flashed, set up the calculator:
    This installs `prgmTIAI` on the calculator.
 
 2. Run `prgmTIAI`.
-3. Go to **SETTINGS > CONFIGURE**. The calculator will display an AP name.
-4. On your phone or computer, connect to the **S9 Hotspot** network (password: `12345678`).
-5. Open a browser and go to **http://192.168.4.1**. The page does not open automatically. If your phone shows "no internet", stay connected to the network. Enter these items:
-   - WiFi network name (SSID) and password
-   - OpenAI API key
-6. Save. The ESP32 will reboot with the new settings.
-7. Back on the calculator, go to **SETTINGS > CONNECT**.
+3. Open the TI-84 AI app on your iPhone, then go to **SETTINGS > CONNECT** on the calculator. The calculator should display "CONNECTED".
 
 You're ready. Use **SEND MESSAGE** to type a prompt, **REPLY** to follow up, or **TAKE PHOTO** to snap and solve. Scroll through long responses with the up/down keys.
 
 When finished, pop out a battery to completely kill power to the ESP32. Use NiMH rechargeables (1.2V).
 
-## Camera Debug Hotspot
+## Provisioning a Fresh Board (One-Time)
 
-When enabled and connected to WiFi, the ESP32 also starts a secondary AP called **iPhone 15 Pro Max** (password: `12345678`). Connect to it and visit `http://192.168.8.1:81/` to see a live camera preview. The debug AP can be toggled on or off from the config portal.
+The API key and settings live in the ESP32's flash (NVS). There is no config portal: provision a board over the USB serial console instead.
+
+1. Start a serial terminal: `platformio device monitor --baud 115200`.
+2. Type `key <your OpenRouter API key>` and press ENTER.
+
+`help` lists every command (`key`, `model`, `camprof`, `recap`, `status`). Settings apply immediately; no reboot needed. The phone app relays the HTTP calls, so the board itself needs no WiFi.
 
 ## Updating the Embedded TI-BASIC Program
 
