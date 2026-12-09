@@ -25,7 +25,9 @@ constexpr uint8_t kFlagLast = 0x01;
 constexpr size_t kMaxResponseBytes = 4096;
 
 // Largest payload chunk that fits in one ATT payload alongside the header.
-constexpr size_t maxChunkForMtu(size_t mtu) {
+// inline (not constexpr): the xiao env compiles src/ with the framework's
+// -std=gnu++11, which rejects multi-statement constexpr bodies.
+inline size_t maxChunkForMtu(size_t mtu) {
     if (mtu <= kHeaderLen + 3) return 0;
     return mtu - 3 - kHeaderLen;
 }

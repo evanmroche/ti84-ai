@@ -2,10 +2,11 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
 
+#include "ble_protocol.h"
+#include "ble_transport.h"
 #include "config.h"
+#include "relay_client.h"
 #include "wifi_manager.h"
 
 namespace OpenAI {
@@ -14,11 +15,7 @@ namespace {
 
 // Includes reasoning tokens, so keep headroom above the visible answer length.
 constexpr uint16_t kMaxOutputTokens = 4096;
-constexpr unsigned long kWifiReconnectDelayMs = 250;
-constexpr unsigned long kTransportRetryDelayMs = 300;
-constexpr unsigned long kWifiReconnectTimeoutMs = 10000;
-constexpr uint16_t kHttpConnectTimeoutMs = 15000;
-constexpr uint32_t kHttpRequestTimeoutMs = 60000;
+constexpr int kTransportErrorCode = -1;
 constexpr size_t kResponseParseSlack = 4096;
 constexpr size_t kErrorParseSlack = 2048;
 constexpr char kDefaultVisionPrompt[] = "Read the image and answer.";
@@ -33,8 +30,10 @@ struct RequestOptions {
 };
 
 struct RequestResult {
-    int httpCode = HTTPC_ERROR_CONNECTION_REFUSED;
+    int httpCode = kTransportErrorCode;
     String rawBody = "";
+    ble::RelayErr relayErr = ble::kRelayOk;  // relay-side failure code
+    bool tooLong = false;                    // response exceeded the 4 KB cap
 };
 
 // OpenRouter has no server-side conversation storage, so keep the last
@@ -85,38 +84,6 @@ String buildVisionInstructions() {
         instructions += CAMERA_RECAP_SUFFIX;
     }
     return instructions;
-}
-
-void logDnsState(const char *prefix) {
-    Serial.printf("%s dns1=%s dns2=%s\n",
-                  prefix,
-                  WiFi.dnsIP(0).toString().c_str(),
-                  WiFi.dnsIP(1).toString().c_str());
-}
-
-bool ensureOpenAIHostResolves() {
-    IPAddress resolved;
-    if (WiFi.hostByName(OPENAI_HOST, resolved)) {
-        Serial.printf("DNS OK: %s -> %s\n", OPENAI_HOST, resolved.toString().c_str());
-        return true;
-    }
-
-    logDnsState("DNS fail:");
-    Serial.println("Reconnecting WiFi to recover DNS...");
-    WifiManager::disconnect();
-    delay(kWifiReconnectDelayMs);
-    if (!WifiManager::connect(kWifiReconnectTimeoutMs)) {
-        return false;
-    }
-
-    if (WiFi.hostByName(OPENAI_HOST, resolved)) {
-        Serial.printf("DNS OK after reconnect: %s -> %s\n",
-                      OPENAI_HOST, resolved.toString().c_str());
-        return true;
-    }
-
-    logDnsState("DNS still failing:");
-    return false;
 }
 
 void addTextMessage(JsonArray messages, const char *role, const String &text) {
@@ -276,52 +243,65 @@ String extractErrorMessage(const String &rawResponse) {
 RequestResult runRequest(const String &body, const String &apiKey) {
     RequestResult result;
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setHandshakeTimeout(30);
-    // Vision + reasoning responses can take a while before the first body
-    // byte arrives. A short socket read timeout truncates the body and the
-    // truncated JSON fails to parse ("malformed response").
-    client.setTimeout(90);
+    // Wait for any in-flight request (e.g. a connect-time time sync) to
+    // finish before queueing this one.
+    const unsigned long waitStart = millis();
+    while (RelayClient::busy() && millis() - waitStart < 20000) {
+        BleTransport::poll();
+        RelayClient::poll();
+        delay(5);
+    }
 
-    HTTPClient http;
     const String url = "https://" + String(OPENAI_HOST) + String(OPENAI_PATH);
-    if (!http.begin(client, url)) {
-        result.rawBody = "begin failed";
+    const uint16_t msgId = RelayClient::reserveId();
+
+    // Build the relay envelope. The chat-completions body is embedded as a
+    // JSON string value, so appendJsonString escapes quotes and backslashes.
+    String env;
+    env.reserve(body.length() * 2 + 320);
+    env += "{\"id\":";
+    env += String(msgId);
+    env += ",\"method\":\"POST\",\"url\":\"";
+    env += url;
+    env += "\",\"headers\":{\"Content-Type\":\"application/json\",";
+    env += "\"Authorization\":\"Bearer ";
+    env += apiKey;
+    env += "\"},\"body\":";
+    appendJsonString(env, body);
+    env += "}";
+
+    Serial.printf("[relay] sending id=%u env=%u bytes\n",
+                  (unsigned)msgId, (unsigned)env.length());
+
+    if (!RelayClient::send(msgId, (const uint8_t *)env.c_str(), env.length())) {
+        result.rawBody = "relay busy";
         return result;
     }
+    env = "";  // the queue entry holds its own copy now
 
-    http.setReuse(false);
-    http.setConnectTimeout(kHttpConnectTimeoutMs);
-    http.setTimeout(kHttpRequestTimeoutMs);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Authorization", "Bearer " + apiKey);
+    // Block until the phone delivers a terminal response. The relay state
+    // machine (retries, grace, deferred) runs inside these polls.
+    RelayClient::Result r;
+    for (;;) {
+        BleTransport::poll();
+        r = RelayClient::poll();
+        if (r.received) break;
+        delay(5);
+    }
 
-    result.httpCode = http.POST(body);
-    if (result.httpCode > 0) {
-        result.rawBody = http.getString();
+    Serial.printf("[relay] done id=%u err=%d status=%d bodyLen=%u tooLong=%d\n",
+                  (unsigned)r.msgId, (int)r.err, r.status,
+                  (unsigned)r.body.length(), r.tooLong ? 1 : 0);
+
+    result.relayErr = r.err;
+    result.tooLong = r.tooLong;
+    if (r.err == ble::kRelayOk || r.err == ble::kRelayHttp) {
+        result.httpCode = r.status;
+        result.rawBody = r.body;
     } else {
-        result.rawBody = http.errorToString(result.httpCode);
+        result.rawBody = r.body;
     }
-    http.end();
-
-    Serial.printf("API result code: %d\n", result.httpCode);
     return result;
-}
-
-RequestResult runRequestWithRetry(const String &body, const String &apiKey) {
-    RequestResult result = runRequest(body, apiKey);
-    if (result.httpCode > 0) {
-        return result;
-    }
-
-    Serial.printf("Transport error %d. Retrying once...\n", result.httpCode);
-    delay(kTransportRetryDelayMs);
-    WifiManager::disconnect();
-    delay(kWifiReconnectDelayMs);
-    WifiManager::connect(kWifiReconnectTimeoutMs);
-    ensureOpenAIHostResolves();
-    return runRequest(body, apiKey);
 }
 
 }  // namespace
@@ -344,10 +324,6 @@ String chat(const String &userMessage,
             const String &imageBase64 = "",
             bool includeHistory = false,
             bool updateTextHistory = false) {
-    if (!WifiManager::isConnected()) {
-        return "Error: WiFi not connected";
-    }
-
     const String apiKey = WifiManager::getAPIKey();
     if (apiKey.length() == 0) {
         return "Error: No API key configured";
@@ -361,22 +337,30 @@ String chat(const String &userMessage,
     options.isVision = imageBase64.length() > 0;
     options.instructions = options.isVision ? buildVisionInstructions() : String(SYSTEM_PROMPT);
 
-    if (!ensureOpenAIHostResolves()) {
-        return "DNS ERROR";
-    }
-
     RequestResult result;
     {
         // Scoped so the (potentially large) request body is freed before the
         // response JSON document is allocated.
         const String body = buildRequestBody(options);
-        result = runRequestWithRetry(body, apiKey);
+        result = runRequest(body, apiKey);
     }
     // Free the vision payload copy too; it is not needed after the request.
     options.imageBase64 = "";
 
     String response;
-    if (result.httpCode == 200) {
+    if (result.tooLong) {
+        response = "Error: response too long";
+    } else if (result.relayErr == ble::kRelayTimeout) {
+        response = "RELAY TIMEOUT";
+    } else if (result.relayErr == ble::kRelayInternal) {
+        response = "PHONE NET ERROR";
+    } else if (result.relayErr == ble::kRelayBadFrame) {
+        response = "RELAY BAD FRAME";
+    } else if (result.relayErr == ble::kRelayHttp) {
+        response = "API error " + String(result.httpCode) + ": " +
+                   extractErrorMessage(result.rawBody);
+        Serial.println(response);
+    } else if (result.httpCode == 200) {
         response = extractOutputText(result.rawBody);
 
         if (shouldStoreResponse(options)) {
@@ -387,11 +371,8 @@ String chat(const String &userMessage,
                    extractErrorMessage(result.rawBody);
         Serial.println(response);
     } else {
-        if (result.rawBody == "connection refused") {
-            response = "DNS/NET ERROR";
-        } else {
-            response = "HTTP error " + String(result.httpCode) + ": " + result.rawBody;
-        }
+        // The relay could not accept the request (busy or queue full).
+        response = "RELAY BUSY";
         Serial.println(response);
     }
 

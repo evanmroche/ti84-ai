@@ -3,10 +3,12 @@
 #include <CBL2.h>
 #include <TIVar.h>
 
+#include "ble_transport.h"
 #include "camera.h"
 #include "config.h"
 #include "openai_client.h"
 #include "program_data.h"
+#include "relay_client.h"
 #include "wifi_manager.h"
 
 namespace {
@@ -17,6 +19,7 @@ constexpr int kMaxResponseLines = 72;
 constexpr int kResponseWindowLines = 5;
 constexpr unsigned long kHeartbeatIntervalMs = 10000;
 constexpr unsigned long kProgramSendDelayMs = 300;
+constexpr unsigned long kConnectBleTimeoutMs = 20000;
 constexpr uint8_t kTiMachineIdComputer = 0x23;
 constexpr uint8_t kTiVarTypeProgram = 0x05;
 constexpr uint8_t kTiCmdRequestToSend = 0xC9;
@@ -56,6 +59,11 @@ bool startConfigFlag = false;
 PendingTextCommand pendingTextCommand = PendingTextCommand::None;
 unsigned long lastHeartbeat = 0;
 unsigned long sendProgramAt = 0;
+
+// BLE connect wait (calculator CONNECT command) and phone-link edge tracking.
+bool connectBlePending = false;
+unsigned long connectBleDeadline = 0;
+bool bleWasConnected = false;
 
 int currentTopLine = 0;
 int totalResponseLines = 0;
@@ -431,25 +439,25 @@ void armPendingTextCommand(PendingTextCommand command) {
 }
 
 void cmdConnect() {
-    if (WifiManager::isConnected()) {
+    if (BleTransport::connected()) {
         queueResponse("CONNECTED");
         return;
     }
-    if (WifiManager::isConnectPending()) {
-        // Already connecting; don't queue anything so TI-BASIC poll loop
-        // keeps spinning on "READY" until pollConnect() delivers the result.
+    if (connectBlePending) {
+        // Already advertising and waiting; don't queue anything so the
+        // TI-BASIC poll loop keeps spinning on "READY" until the link-up
+        // handling in loop() delivers the result.
         return;
     }
 
-    if (!WifiManager::beginConnect()) {
-        queueError("NO WIFI CFG");
-    }
-    // No response queued -- pollConnect() in loop() will queue
-    // "CONNECTED" or "WIFI FAILED" when the handshake finishes.
+    BleTransport::ensureAdvertising();
+    connectBlePending = true;
+    connectBleDeadline = millis() + kConnectBleTimeoutMs;
+    // No response queued -- loop() will queue "CONNECTED" or "BLE FAILED".
 }
 
 void cmdDisconnect() {
-    WifiManager::disconnect();
+    BleTransport::disconnect();
     queueResponse("DISCONNECTED");
 }
 
@@ -459,11 +467,6 @@ void cmdConfigure() {
 }
 
 void cmdSnapSolve() {
-    if (!WifiManager::isConnected()) {
-        queueError("NO WIFI");
-        return;
-    }
-
     String imageBase64 = Camera::captureBase64();
     if (imageBase64.length() == 0) {
         queueError("CAMERA FAIL");
@@ -500,10 +503,6 @@ void cmdScrollUp() {
 }
 
 void handleTextPrompt(const String &text, bool isReply) {
-    if (!WifiManager::isConnected()) {
-        queueError("NO WIFI");
-        return;
-    }
     if (text.length() == 0) {
         queueError("EMPTY PROMPT");
         return;
@@ -665,6 +664,8 @@ void setup() {
     Camera::applyQualityProfile(WifiManager::cameraQualityProfile());
     Serial.println("Camera init deferred until first photo/debug use.");
 
+    BleTransport::begin();
+
     cbl.setLines(PIN_TIP, PIN_RING);
     cbl.resetLines();
     cbl.setupCallbacks(header, data, kMaxDataLen, onReceived, onRequest);
@@ -682,21 +683,43 @@ void setup() {
 void loop() {
     cbl.eventLoopTick(true);
 
+    // Phone-link edge: when the phone connects, ask for the time so the RTC
+    // is set before the first request (the phone replaces NTP here).
+    const bool bleConnected = BleTransport::connected();
+    if (bleConnected && !bleWasConnected) {
+        if (!RelayClient::busy()) {
+            RelayClient::requestTime();
+        }
+    }
+    bleWasConnected = bleConnected;
+
+    // Keep the transport pumping outside blocking calls: advertising policy,
+    // connection params, and the request queue.
+    BleTransport::poll();
+    if (RelayClient::busy()) {
+        // A request is in flight outside OpenAI::runRequest (e.g. a time
+        // sync); drive it so it can finish or time out.
+        RelayClient::poll();
+    }
+
     const unsigned long now = millis();
     if (now - lastHeartbeat >= kHeartbeatIntervalMs) {
         lastHeartbeat = now;
-        Serial.printf("[%lus] alive, unlocked=%d wifi=%d pending=%d\n",
-                      now / 1000, unlocked, WiFi.status(), WifiManager::isConnectPending());
+        Serial.printf("[%lus] alive, unlocked=%d ble=%d pending=%d\n",
+                      now / 1000, unlocked,
+                      BleTransport::connected() ? (BleTransport::subscribed() ? 2 : 1) : 0,
+                      connectBlePending ? 1 : 0);
     }
 
     WifiManager::handleConfigPortal();
 
-    if (WifiManager::isConnectPending()) {
-        WifiManager::ConnectResult result = WifiManager::pollConnect();
-        if (result == WifiManager::ConnectResult::Connected) {
+    if (connectBlePending) {
+        if (BleTransport::connected()) {
+            connectBlePending = false;
             queueResponse("CONNECTED");
-        } else if (result == WifiManager::ConnectResult::Failed) {
-            queueError("WIFI FAILED");
+        } else if (millis() > connectBleDeadline) {
+            connectBlePending = false;
+            queueError("BLE FAILED");
         }
     }
 
