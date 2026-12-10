@@ -74,7 +74,10 @@ void poll() {
     while (g_next < g_total &&
            BleTransport::queueCount() < ble::kQueueLimit - 1) {
         const size_t off = g_next * photochunk::kChunkBytes;
-        const size_t len = photochunk::chunkLen(g_next, g_total);
+        // chunkLen takes the total CHARACTER count, not the chunk count
+        // (passing g_total here gave chunk 0 a 34-char body and every
+        // later chunk an empty one).
+        const size_t len = photochunk::chunkLen(g_next, g_b64.length());
 
         String env;
         env.reserve(len + 200);

@@ -1,21 +1,24 @@
 # Next Steps
 
-Working notes. Status: bench-validated (fw 1.4.2). The cap-split pass
-raised the request cap to 32 KB (MTU-aware) and hardened framing. fw
-1.4.2 fixes the photo-queue bug: `pump()` drops completed photo heads so
-streams complete and requests do not hang. It also adds the console
-`photo` command and TOO LARGE screen text. The bench log shows an
-`err=null status=200` answer and `[photo] sent` (34 chunks, pending=0).
-All three firmware environments build, and native tests pass 25 of 25.
+Working notes. Status: bench-validated end to end (fw 1.4.3). The
+cap-split pass raised the request cap to 32 KB (MTU-aware) and hardened
+framing. fw 1.4.2 fixes the photo-queue bug (`pump()` drops completed
+photo heads). fw 1.4.3 fixes the chunk-length bug: `chunkLen` was called
+with the chunk count instead of the character count, so every chunk
+after the first shipped an empty body. The full bench run now shows
+`err=null status=200`, `[photo] sent (34 chunks)`, and on the phone
+`complete: 99241B saved=true` - the photo lands in the library. All
+three firmware environments build, and native tests pass 25 of 25.
 
 Bench results (board on USB, phone linked, no calculator attached):
 the camera is an OV3660 (pid 0x3660), not the OV5640 the README assumes.
-On a text page the ladder walks UXGA q6 (77 KB b64) -> SVGA q10 (129 KB,
-text compresses poorly) -> VGA q10 (12.5 KB) and lands on VGA 640x480,
-16x the pixels of the old QQVGA floor. The relay envelope ran 14 KB
-under the 32 KB cap, and the photo streamed to the phone in 24 chunks.
-After the app reinstall, the bench log validates the queue fix:
-`err=null status=200` and `[photo] sent` (34 chunks).
+The ladder adapts per scene: text pages walk UXGA -> SVGA (129 KB,
+compresses poorly) -> VGA and land on VGA 640x480; other scenes fit
+SVGA (20.8 KB b64) directly. Either way the model sees 16-25x the
+pixels of the old QQVGA floor, and the phone saves the full SVGA copy.
+The model's verdict on the bench scene: "no readable text, too dark,
+blurry" - bytes are solved, optics (focus, light, distance) is the
+next lever (phase D below).
 
 Board: the calculator's ESP32 is the keeper. It has PSRAM and queues
 preset 2 (size 13, q=6). The "missing PSRAM" log came from a different
