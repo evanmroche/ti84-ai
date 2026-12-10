@@ -144,7 +144,7 @@ The API key and settings live in the ESP32's flash (NVS). There is no config por
 1. Start a serial terminal: `platformio device monitor --baud 115200`.
 2. Type `key <your OpenRouter API key>` and press ENTER.
 
-`help` lists every command (`key`, `model`, `camprof`, `recap`, `status`). Settings apply immediately; no reboot needed. The phone app relays the HTTP calls, so the board itself needs no WiFi.
+`help` lists every command (`key`, `model`, `camprof`, `recap`, `photo`, `status`). Settings apply immediately; no reboot needed. `photo` runs a snap-solve on the bench, without the calculator. The phone app relays the HTTP calls, so the board itself needs no WiFi.
 
 ## Updating the Embedded TI-BASIC Program
 

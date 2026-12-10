@@ -410,6 +410,9 @@ String chat(const String &userMessage,
         response = "PHONE NET ERROR";
     } else if (result.relayErr == ble::ErrCode::kNotAllowed) {
         response = "HOST NOT ALLOWED";
+    } else if (result.relayErr == ble::ErrCode::kTooLarge) {
+        // The phone found the request or the response over its cap.
+        response = "TOO LARGE";
     } else if (result.relayErr == ble::ErrCode::kBadRequest) {
         response = "RELAY BAD REQUEST";
     } else if (result.httpCode == 200) {

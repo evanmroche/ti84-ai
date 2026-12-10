@@ -42,7 +42,7 @@ async def main():
     ap.add_argument("--reset", action="store_true",
                     help="reset the board over USB CDC first for a fresh "
                          "30 s fast-advertising window")
-    ap.add_argument("--expect-fw", default="1.4.0",
+    ap.add_argument("--expect-fw", default="1.4.2",
                     help="firmware version the INFO characteristic should report")
     args = ap.parse_args()
 

@@ -1,18 +1,21 @@
 # Next Steps
 
-Working notes. Status: sharpness pass (fw 1.4.0). The portal pass f02818b
-removed the WiFi AP and web UI; provisioning runs over the serial
-console. The app overrides key/model per request and saves every
-snap-solve photo to the phone. The cap-split pass (this one) raised the
-request cap to 32 KB (MTU-aware), rewrote the vision ladder to land on
-SVGA/VGA, and logs the camera sensor PID. The review pass hardened the
-framing: send() refuses anything the live MTU cannot frame, pump() holds
-an unframeable head instead of wrapping fragIndex, and the phone
-reassembler's 5 s clock is per fragment (a steady stream no longer times
-out mid-message). Firmware: all three build environments pass, native
-tests 25 of 25. App: builds, tests 28 of 28 (iPhone 17 Pro simulator).
-All of it is untested on the board: the board was unplugged. Flash and
-run the checks below.
+Working notes. Status: bench-validated (fw 1.4.2). The cap-split pass
+raised the request cap to 32 KB (MTU-aware) and hardened framing. fw
+1.4.2 fixes the photo-queue bug: `pump()` drops completed photo heads so
+streams complete and requests do not hang. It also adds the console
+`photo` command and TOO LARGE screen text. The bench log shows an
+`err=null status=200` answer and `[photo] sent` (34 chunks, pending=0).
+All three firmware environments build, and native tests pass 25 of 25.
+
+Bench results (board on USB, phone linked, no calculator attached):
+the camera is an OV3660 (pid 0x3660), not the OV5640 the README assumes.
+On a text page the ladder walks UXGA q6 (77 KB b64) -> SVGA q10 (129 KB,
+text compresses poorly) -> VGA q10 (12.5 KB) and lands on VGA 640x480,
+16x the pixels of the old QQVGA floor. The relay envelope ran 14 KB
+under the 32 KB cap, and the photo streamed to the phone in 24 chunks.
+After the app reinstall, the bench log validates the queue fix:
+`err=null status=200` and `[photo] sent` (34 chunks).
 
 Board: the calculator's ESP32 is the keeper. It has PSRAM and queues
 preset 2 (size 13, q=6). The "missing PSRAM" log came from a different
@@ -115,11 +118,13 @@ Phases:
 
 1. Reflash the keeper board (it was unplugged at the end of the pass):
    `pio run -e xiao_esp32s3 -t upload --upload-port /dev/cu.usbmodem*`.
-2. Confirm snap-solve + photo end to end (TAKE PHOTO): watch the
-   `Camera sensor:` PID line, the `Vision step` lines (expect SVGA to
-   fit at MTU >= 134), the envelope up to 32 KB, then the `[photo]`
-   lines, and check the saved photo in the phone's library. Rerun the
-   B tests: they now also check INFO maxReq=32768.
+2. Confirm snap-solve + photo end to end on the KEEPER board (in the
+   calculator) with TAKE PHOTO. The bench board already ran it via the
+   console `photo` command: PID logged (OV3660), ladder landed on VGA
+   (SVGA q10 does NOT fit a text page: 129 KB b64), envelope 14 KB,
+   photo streamed. On the keeper, expect the same, plus the calculator
+   screen answer. Then check the saved photo in the phone's library and
+   rerun the B tests (they now check INFO maxReq=32768).
 3. Measure idle current with a power analyzer. Light sleep is off, the
    CPU runs at 80 MHz, and the AP is gone. The idle floor should sit
    well under the ~30-40 mA awake figure.

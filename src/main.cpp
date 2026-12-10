@@ -465,11 +465,15 @@ void cmdDisconnect() {
 //   model <id>     save the OpenRouter model id
 //   camprof <n>    0=Fast VGA, 1=Balanced SXGA, 2=Sharp UXGA (applied live)
 //   recap <0|1>    repeat the image text before the answer
+//   photo          snap-solve now: capture, relay, stream the photo copy.
+//                  Bench testing without a calculator; prints the answer.
 //   status         print stored settings and link state
 //   help           list the commands
 constexpr size_t kConsoleLineMax = 256;
 char consoleLine[kConsoleLineMax];
 size_t consoleLen = 0;
+
+void cmdSnapSolve();
 
 String consoleTrim(const String &value) {
     int end = value.length();
@@ -517,6 +521,13 @@ void runConsoleCommand(const char *line) {
         }
         Credentials::setPhotoRecapEnabled(v == 1);
         Serial.printf("OK recap=%d\n", (int)v);
+    } else if (cmd == "photo") {
+        Serial.println("[console] snap-solve");
+        cmdSnapSolve();
+        // No calculator attached: show the answer on the console instead.
+        // The photo copy streams to the phone after this returns.
+        Serial.println("answer:");
+        Serial.println(getPageWindow(0));
     } else if (cmd == "status") {
         Serial.printf("status: apikey_len=%d model='%s' camprof=%u recap=%d ble=%d heap=%u\n",
                       (int)Credentials::getAPIKey().length(),
@@ -531,6 +542,7 @@ void runConsoleCommand(const char *line) {
         Serial.println("  model <id>     save the OpenRouter model id");
         Serial.println("  camprof <n>    0=Fast VGA, 1=Balanced SXGA, 2=Sharp UXGA");
         Serial.println("  recap <0|1>    repeat image text before the answer");
+        Serial.println("  photo          snap-solve now (bench test, prints the answer)");
         Serial.println("  status         print settings and link state");
     } else {
         Serial.printf("unknown command '%s'; try help\n", cmd.c_str());

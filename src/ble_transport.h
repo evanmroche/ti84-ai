@@ -331,6 +331,14 @@ bool enqueue(uint8_t msgId, const uint8_t *payload, size_t len,
 // Stops early when the link is down, the phone has not subscribed, or the
 // notify buffer pool is full (the offset is not advanced on failure).
 void pump() {
+    // Drop completed PHOTO heads first so the queue advances. Photo chunks
+    // are fire-and-forget; a sent head must never block a relay request or
+    // the next chunk behind it. headSent() excludes photo entries (they are
+    // not relay requests), so this is the photo-side drop. RelayClient drops
+    // request heads. Loop task only: the queue has a single owner.
+    while (!g_queue.empty() && g_queue.front().isPhoto && g_queue.front().sentDone) {
+        g_queue.erase(g_queue.begin());
+    }
     if (g_queue.empty()) return;
     QueueEntry &entry = g_queue.front();
     if (entry.sentDone) return;
@@ -442,11 +450,6 @@ size_t queueCount() {
 bool headSent() {
     return !g_queue.empty() && g_queue.front().sentDone &&
            !g_queue.front().isPhoto;
-}
-
-// True when the head queue entry is a PHOTO chunk. Loop task only.
-bool headIsPhoto() {
-    return !g_queue.empty() && g_queue.front().isPhoto;
 }
 
 // True when any queued entry is a PHOTO chunk. Loop task only.

@@ -21,10 +21,10 @@
 // means the phone answers bad_request instead of saving.
 //
 // Queue etiquette: at most kQueueLimit-1 photo entries are ever queued, so
-// a relay request always has a free slot, and completed photo heads are
-// dropped here (RelayClient only drops request heads). headSent() is
-// photo-aware, so a request queued behind photo chunks starts its deadline
-// only when its own frames went out.
+// a relay request always has a free slot. BleTransport::pump() drops
+// completed photo heads (RelayClient drops request heads), so the queue
+// keeps advancing. headSent() is photo-aware, so a request queued behind
+// photo chunks starts its deadline only when its own frames went out.
 //
 // Loop task only.
 
@@ -65,11 +65,9 @@ bool active() { return g_sending; }
 void poll() {
     if (!g_sending) return;
 
-    // Drop completed photo heads so the queue advances. Request heads
-    // belong to RelayClient.
-    while (BleTransport::headIsPhoto() && BleTransport::headSent()) {
-        BleTransport::dropHead();
-    }
+    // Completed photo heads are dropped by BleTransport::pump() (the old
+    // headIsPhoto() && headSent() check here could never fire: headSent()
+    // excludes photo entries). Request heads belong to RelayClient.
 
     // Keep chunks flowing while a slot is free (one slot stays reserved
     // for relay requests).
