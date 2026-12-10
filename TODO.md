@@ -1,11 +1,14 @@
 # Next Steps
 
-Working notes. Status: photo pass (fw 1.3.0). The portal pass f02818b
+Working notes. Status: sharpness pass (fw 1.4.0). The portal pass f02818b
 removed the WiFi AP and web UI; provisioning runs over the serial
-console. The app now overrides key/model per request and saves every
-snap-solve photo to the phone. Firmware: all three build environments
-pass, native tests 23 of 23. App: builds, tests 27 of 27 (iPhone 17 Pro
-simulator).
+console. The app overrides key/model per request and saves every
+snap-solve photo to the phone. The cap-split pass (this one) raised the
+request cap to 32 KB (MTU-aware), rewrote the vision ladder to land on
+SVGA/VGA, and logs the camera sensor PID. Firmware: all three build
+environments pass, native tests 25 of 25. App: builds, tests 27 of 27
+(iPhone 17 Pro simulator). All of it is untested on the board: the
+board was unplugged. Flash and run the checks below.
 
 Board: the calculator's ESP32 is the keeper. It has PSRAM and queues
 preset 2 (size 13, q=6). The "missing PSRAM" log came from a different
@@ -82,10 +85,13 @@ snap-solve against ~258 KB free).
 
 Phases:
 
-1. A (the cap split + ladder): frame_codec kMaxRequestBytes knob
-   (default 32768), MTU-aware vision budget, ladder SVGA q10 -> VGA q10
-   -> QVGA q12 -> QQVGA q12 -> 96x96, native + app tests, docs. The
-   PHOTO path and its knobs stay as they are.
+1. A (the cap split + ladder) - CODE DONE, needs the board. frame_codec
+   kMaxRequestBytes 32768 + maxRequestBytesForMtu() (256-fragment
+   ceiling), MTU-aware vision budget, ladder configured preset -> SVGA
+   q10 -> VGA q10 -> QVGA q12 -> QQVGA q10 -> QQVGA q20 -> 96x96 q20,
+   INFO maxReq field, B-test check, native + app tests, docs. fw 1.4.0.
+   The PHOTO path and its knobs stay as they are. On the board, expect
+   the `Vision step` log to land on SVGA (~20 KB) at MTU >= 134.
 2. D (measure, and likely the real culprit): log the sensor PID at
    camera init (OV2640/OV3660/OV5640 tells us the module), capture test
    pages at 20/40/60/100 cm, and check sharpness in the phone's saved
@@ -106,8 +112,10 @@ Phases:
 1. Reflash the keeper board (it was unplugged at the end of the pass):
    `pio run -e xiao_esp32s3 -t upload --upload-port /dev/cu.usbmodem*`.
 2. Confirm snap-solve + photo end to end (TAKE PHOTO): watch the
-   `Vision step` lines and the envelope at or below 4096 B, then the
-   `[photo]` lines, and check the saved photo in the phone's library.
+   `Camera sensor:` PID line, the `Vision step` lines (expect SVGA to
+   fit at MTU >= 134), the envelope up to 32 KB, then the `[photo]`
+   lines, and check the saved photo in the phone's library. Rerun the
+   B tests: they now also check INFO maxReq=32768.
 3. Measure idle current with a power analyzer. Light sleep is off, the
    CPU runs at 80 MHz, and the AP is gone. The idle floor should sit
    well under the ~30-40 mA awake figure.

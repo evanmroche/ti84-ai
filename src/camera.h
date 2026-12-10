@@ -42,6 +42,22 @@ static uint8_t resolveQualityProfile(uint8_t profile, framesize_t *frameSize, in
     }
 }
 
+// Sensor name by product ID. Tells us which module is mounted. Note:
+// pid 0x5640 covers BOTH the fixed-focus camera that ships with the Sense
+// board and the AF module; the pid does not reveal the VCM motor.
+inline const char *sensorName(uint32_t pid) {
+    switch (pid) {
+        case 0x5640: return "OV5640";
+        case 0x3660: return "OV3660";
+        case 0x2640: return "OV2640";
+        case 0x3640: return "OV3640";
+        case 0x7670: return "OV7670";
+        case 0x9281: return "OV9281";
+        case 0x5645: return "OV5645";
+        default: return "unknown";
+    }
+}
+
 bool init() {
     if (initialized) return true;
 
@@ -88,6 +104,8 @@ bool init() {
 
     sensor_t *s = esp_camera_sensor_get();
     if (s) {
+        Serial.printf("Camera sensor: %s pid=0x%04x\n",
+                      sensorName(s->id.PID), (unsigned)s->id.PID);
         s->set_vflip(s, 1);
         s->set_hmirror(s, 0);
 
@@ -202,12 +220,13 @@ String captureBase64() {
     return result;
 }
 
-// Capture until the base64 fits maxB64Bytes. Relay requests cap at 4096
-// bytes total, so a full-size photo cannot go through: walk the sensor down
-// (configured preset -> QQVGA -> 96x96, compressing harder at each step) and
-// return the largest capture that fits. Returns "" when every step fails or
-// none fits. The sensor is restored to the configured preset afterwards so
-// later debug previews keep full quality.
+// Capture until the base64 fits maxB64Bytes. The request cap is MTU-aware
+// (frame::maxRequestBytesForMtu): 32 KB on a healthy link, ~4 KB forced to
+// MTU 23. Walk the sensor down (configured preset -> SVGA -> VGA -> QVGA ->
+// QQVGA -> 96x96, compressing harder at each step) and return the largest
+// capture that fits. Returns "" when every step fails or none fits. The
+// sensor is restored to the configured preset afterwards so later debug
+// previews keep full quality.
 String captureBase64Fit(size_t maxB64Bytes) {
     if (!initialized && !init()) return "";
 
@@ -215,9 +234,18 @@ String captureBase64Fit(size_t maxB64Bytes) {
         framesize_t size;
         int quality;
     };
+    // Text-first ladder: the first capture that fits the budget wins.
+    // Typical document sizes at these qualities (content-dependent, from
+    // ESP32-CAM benchmarks): SVGA q10 ~20 KB, VGA q10 ~10 KB, QVGA q12
+    // ~4-5 KB, QQVGA q10 ~2.5-3 KB. With the 32 KB request cap, documents
+    // usually land on SVGA (800x600); a forced MTU-23 link shrinks the
+    // budget to ~4 KB and lands on QQVGA as before.
     static const Step kSteps[] = {
-        {configuredFrameSize, configuredJpegQuality},
-        {FRAMESIZE_QQVGA, 10},
+        {configuredFrameSize, configuredJpegQuality},  // best when it fits
+        {FRAMESIZE_SVGA, 10},    // 800x600 - the usual landing spot
+        {FRAMESIZE_VGA, 10},     // 640x480
+        {FRAMESIZE_QVGA, 12},    // 320x240
+        {FRAMESIZE_QQVGA, 10},   // 160x120 - the old floor
         {FRAMESIZE_QQVGA, 20},
         {FRAMESIZE_96X96, 20},
     };

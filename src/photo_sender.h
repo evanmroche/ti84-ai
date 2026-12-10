@@ -2,22 +2,23 @@
 
 // Chunked full-resolution photo sender (the PHOTO message path).
 //
-// The snap-solve request carries a downscaled image: the relay request cap
-// is 4096 bytes, so the model only ever sees a small capture. The phone copy
-// is different - main.cpp captures at the photo preset after the answer is
-// on the calculator screen, base64-encodes it, and hands it to start().
-// poll() then streams it through the existing transport queue as PHOTO
-// envelope messages:
+// The snap-solve request carries a budget-sized image: the relay request cap
+// is MTU-aware (32 KB on a healthy link), so the model sees a downscaled
+// capture. The phone copy is different - main.cpp captures at the photo
+// preset after the answer is on the calculator screen, base64-encodes it,
+// and hands it to start(). poll() then streams it through the existing
+// transport queue as PHOTO envelope messages:
 //
 //   {"v":1,"id":"<id>","method":"PHOTO","url":"","body":"<chunk>",
 //    "b64":true,"chunk":i,"chunks":N,"timeoutMs":7000}
 //
-// Each chunk is its own frame message (msgId, reassembly, and 4096 B cap all
-// apply per chunk). The phone accumulates chunks by id, saves the JPEG to
-// the photo library when the last chunk lands, and answers once with that
-// id. The ESP32 ignores that answer (unknown id, relay idle). Chunks are
-// fire-and-forget: the queue plus notify back-pressure paces the stream,
-// and a lost chunk means the phone answers bad_request instead of saving.
+// Each chunk is its own frame message (msgId, reassembly, and the request
+// cap all apply per chunk; chunks stay at 3900 B regardless of the cap).
+// The phone accumulates chunks by id, saves the JPEG to the photo library
+// when the last chunk lands, and answers once with that id. The ESP32
+// ignores that answer (unknown id, relay idle). Chunks are fire-and-forget:
+// the queue plus notify back-pressure paces the stream, and a lost chunk
+// means the phone answers bad_request instead of saving.
 //
 // Queue etiquette: at most kQueueLimit-1 photo entries are ever queued, so
 // a relay request always has a free slot, and completed photo heads are

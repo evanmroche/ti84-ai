@@ -42,7 +42,7 @@ async def main():
     ap.add_argument("--reset", action="store_true",
                     help="reset the board over USB CDC first for a fresh "
                          "30 s fast-advertising window")
-    ap.add_argument("--expect-fw", default="1.3.0",
+    ap.add_argument("--expect-fw", default="1.4.0",
                     help="firmware version the INFO characteristic should report")
     args = ap.parse_args()
 
@@ -95,6 +95,8 @@ async def main():
     check(f"info-fw-{args.expect_fw}", info.get("fw") == args.expect_fw,
           f"fw={info.get('fw')}")
     check("info-maxmsg-4096", info.get("maxMsg") == 4096, f"maxMsg={info.get('maxMsg')}")
+    check("info-maxreq-32768", info.get("maxReq") == 32768,
+          f"maxReq={info.get('maxReq')}")
     check("info-st-connected", info.get("st") in (1, 2), f"st={info.get('st')}")
     print(f"  heap={info.get('heap')} q={info.get('q')} sub={info.get('sub')}")
 

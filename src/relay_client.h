@@ -146,10 +146,11 @@ String newId() {
 
 // Queue a request payload and start the send/retry state machine. The caller
 // built the envelope around `id` (from newId()). The transport copies the
-// payload. Envelopes over the 4096 B cap are refused locally, never sent.
+// payload. Envelopes over the request cap (frame::kMaxRequestBytes) are
+// refused locally, never sent.
 SendResult send(const String &id, const uint8_t *payload, size_t len) {
     if (g_machine.phase != relaypolicy::Phase::Idle) return SendResult::kBusy;
-    if (len > frame::kMaxMessageBytes) {
+    if (len > frame::kMaxRequestBytes) {
         Serial.printf("[relay] id=%s request too large: %u bytes\n",
                       id.c_str(), (unsigned)len);
         return SendResult::kTooLarge;

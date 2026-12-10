@@ -54,9 +54,13 @@ Rules:
 
 - The chunk size is `MTU - 6` bytes: 17 at MTU 23, 179 at MTU 185, 511
   at MTU 517.
-- A message caps at 4096 assembled bytes in BOTH directions. At MTU 23 a
-  full 4096-byte message is 241 fragments, under the 256-fragment
-  ceiling.
+- Message caps are asymmetric. REQ (ESP32 -> phone) assembles up to
+  32768 bytes; RESP (phone -> ESP32) up to 4096, which sizes the
+  ESP32's fixed reassembly buffers. The 256-fragment ceiling (uint8
+  fragIndex) bounds any message at 256 x (MTU - 6) bytes: about 130 KB
+  at MTU 517, 45 KB at 185, 4.3 KB at 23. The send-side request budget
+  is min(32768, 256 x (MTU - 6)), so a forced MTU-23 link degrades
+  gracefully to small messages instead of failing to frame.
 - msgId wraps 255 -> 0. The phone echoes it. The ESP32 never reuses a
   msgId while that request is still deferred, so retries (and deferred
   resends) always take a fresh msgId; responses are matched by the JSON
@@ -65,8 +69,9 @@ Rules:
   replaces any partial for that msgId. A duplicate (lower index) is
   ignored. A gap discards the partial - later fragments are ignored
   until a new fragment 0. A fragment > 0 with no partial is discarded.
-  A partial older than 5 s is discarded. Overflow (> 4096) discards the
-  partial and ignores the rest.
+  A partial older than 5 s is discarded. Overflow (over the direction's
+  cap: 32768 for REQ on the phone, 4096 for RESP on the ESP32) discards
+  the partial and ignores the rest.
 
 Golden vectors (from the app guide):
 
@@ -108,8 +113,9 @@ Payloads are JSON strings inside the frame payload.
 - The host must be on the phone's allowlist (starts empty). `*.example.com`
   matches subdomains only, not the bare domain. A missing host answers
   `not_allowed`.
-- Requests over 4096 bytes are refused locally by the ESP32 (never
-  sent); if one ever got through, the phone answers `too_large`.
+- Requests over the request cap (32768 bytes, or 256 x (MTU - 6) when
+  lower) are refused locally by the ESP32 (never sent); if one ever got
+  through, the phone answers `too_large`.
 
 ### Response (RESP write)
 
@@ -146,7 +152,7 @@ Payloads are JSON strings inside the frame payload.
 |-----|---------|-----------------|----------------|
 | `null` | Done; body holds the HTTP body or error JSON. | yes | Finish the request. |
 | `deferred` | Phone is working in the background. | yes | Hold open; resend the same id every 30 s. |
-| `too_large` | Request over 4096 B. | - | Terminal, no retry. |
+| `too_large` | Request over the request cap. | - | Terminal, no retry. |
 | `timeout` | Phone gave up on its HTTP call. | no | Retry same id (fresh msgId) after backoff. |
 | `network` | Phone-side network failure. | no | Retry same id (fresh msgId) after backoff. |
 | `not_allowed` | Host not on the allowlist. | - | Terminal until the allowlist changes. |
@@ -169,8 +175,8 @@ wrapped in a PHOTO envelope:
 ```
 
 - One chunk is one frame message: 3900 base64 chars, a msgId from the
-  shared transport counter. Reassembly and the 4096 B cap apply per
-  chunk, never across chunks.
+  shared transport counter. Reassembly and the request cap apply per
+  chunk, never across chunks (3900 B fits every cap).
 - The id is one fresh relay id for the whole photo. The phone
   accumulates chunks by id, saves the decoded JPEG to the photo library
   when the last chunk lands, and answers once with that id (err null,
@@ -218,15 +224,20 @@ Back-pressure: every `notify()` return is checked. When the NimBLE mbuf
 pool is full (BLE_HS_ENOMEM) the pump stops without advancing the
 offset, so the remaining fragments go out on the next poll.
 
-## Vision path under the 4096 B request cap
+## Vision path under the request cap
 
-A full-size photo cannot fit the request cap: the envelope skeleton plus
-the camera prompt leaves roughly 2.5 KB for the base64 image. The
-snap-solve path therefore budgets the image (`OpenAI::visionImageBudget`)
-and `Camera::captureBase64Fit` walks the sensor down until the capture
-fits: configured preset -> QQVGA q10 -> QQVGA q20 -> 96x96 q20, then
-restores the configured preset. Expect small, compressed images; the
-model still reads them, fine print gets harder.
+The snap-solve path budgets the image (`OpenAI::visionImageBudget`) and
+`Camera::captureBase64Fit` walks the sensor down until the capture fits:
+configured preset -> SVGA q10 -> VGA q10 -> QVGA q12 -> QQVGA q10 ->
+QQVGA q20 -> 96x96 q20, then restores the configured preset.
+
+The budget is MTU-aware. On a healthy link (MTU >= 134) the cap is the
+full 32768 bytes: after the envelope, API key, model, and prompt
+(~1.5 KB), roughly 30 KB of base64 is left, so documents land on SVGA
+(800x600) - 25x the linear resolution of the old QQVGA floor. A forced
+MTU-23 link shrinks the budget to ~4 KB and steps the ladder down to
+QQVGA as before. Fine print readability still depends on focus: the
+fixed-focus module has one sweet spot, usually near 1 m.
 
 ## Power policy (Mode A: stay connected)
 
@@ -286,12 +297,14 @@ BAT+ to A0 for voltage telemetry.
 Read the INFO characteristic for the handshake and diagnostics:
 
 ```json
-{"proto":1,"fw":"1.3.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
+{"proto":1,"fw":"1.4.0","maxMsg":4096,"maxReq":32768,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
 ```
 
 - `proto`: protocol version. The phone warns if it is not 1.
 - `fw`: firmware version, logged whole by the phone.
-- `maxMsg`: assembled-message cap (4096).
+- `maxMsg`: the ESP32-side reassembly cap (RESP direction, 4096).
+- `maxReq`: the request cap (REQ direction, 32768). The phone assembles
+  requests up to this size; the live ceiling is min(this, 256 x (MTU-6)).
 - `st`: 0 = disconnected, 1 = connected without notify, 2 = connected
   with notify on.
 - `sub`: 1 when the phone enabled REQ notifications.
@@ -335,7 +348,7 @@ Read the INFO characteristic for the handshake and diagnostics:
 
 Serial log markers: `[ble] connected`, `[ble] mtu=`, `[relay] sending`,
 `[relay] done`, `[relay] deferred`, `[relay] resend`, `[relay] retry`,
-`[time] RTC set`, `Vision step`.
+`[time] RTC set`, `Camera sensor:`, `Vision step`.
 
 ## Measured numbers
 
@@ -348,7 +361,9 @@ Firmware build stats (xiao_esp32s3, huge_app partition):
 | Free heap at idle | ~300 KB |
 
 The RAM increase over the pre-conformance build is the reassembler's
-two 4096-byte partial buffers (8 KB BSS).
+two 4096-byte partial buffers (8 KB BSS). The raised request cap costs
+no static RAM: the ESP32 reassembles only responses (fixed buffers),
+while requests stream from heap vectors through the queue.
 
 Power and latency, fill in after the test run:
 

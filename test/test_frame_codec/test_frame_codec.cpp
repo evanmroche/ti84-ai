@@ -414,6 +414,50 @@ void test_deferred_resend_schedule() {
     TEST_ASSERT_EQUAL((int)Phase::Idle, (int)m.phase);
 }
 
+// --- request-cap split (32 KB requests, 4 KB responses) --------------------
+
+void test_max_request_bytes_for_mtu() {
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)frame::maxRequestBytesForMtu(6));     // no room
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)frame::maxRequestBytesForMtu(3));     // below header
+    TEST_ASSERT_EQUAL_UINT(4352u, (unsigned)frame::maxRequestBytesForMtu(23)); // 256 x 17
+    TEST_ASSERT_EQUAL_UINT(32768u, (unsigned)frame::maxRequestBytesForMtu(185)); // cap binds
+    TEST_ASSERT_EQUAL_UINT(32768u, (unsigned)frame::maxRequestBytesForMtu(517));
+    TEST_ASSERT_EQUAL_UINT(32768u, (unsigned)frame::maxRequestBytesForMtu(1024));
+}
+
+void test_large_request_frame_layout() {
+    // A 32 KB request at MTU 517 frames into 65 fragments, under the
+    // 256-fragment ceiling, with only the last fragment flagged.
+    const size_t total = frame::kMaxRequestBytes;
+    const size_t chunk = frame::maxChunkForMtu(517);  // 511
+    const size_t count = frame::frameCount(total, chunk);
+    TEST_ASSERT_EQUAL_UINT(65u, (unsigned)count);
+    TEST_ASSERT_TRUE(count <= frame::kMaxFragments);
+
+    std::vector<uint8_t> payload(total);
+    for (size_t i = 0; i < total; i++) payload[i] = uint8_t(i * 7 + 3);
+
+    std::vector<uint8_t> out(count * (frame::kHeaderLen + chunk));
+    const size_t written = frame::encodeFrames(out.data(), out.size(), 0x33,
+                                               payload.data(), total, chunk);
+    // 64 full frames (3 + 511) plus one short frame (3 + 64).
+    TEST_ASSERT_EQUAL_UINT(64 * (frame::kHeaderLen + chunk) + frame::kHeaderLen + 64,
+                           (unsigned)written);
+
+    size_t off = 0;
+    unsigned lastSeen = 0;
+    for (size_t i = 0; i < count; i++) {
+        TEST_ASSERT_EQUAL_UINT8(0x33, out[off]);
+        TEST_ASSERT_EQUAL_UINT8(uint8_t(i), out[off + 1]);
+        if (out[off + 2] & frame::kFlagLast) lastSeen++;
+        const size_t len = (i + 1 == count) ? total - i * chunk : chunk;
+        TEST_ASSERT_EQUAL_UINT8(payload[i * chunk], out[off + frame::kHeaderLen]);
+        off += frame::kHeaderLen + len;
+    }
+    TEST_ASSERT_EQUAL_UINT(1u, lastSeen);
+    TEST_ASSERT_EQUAL_UINT((unsigned)off, (unsigned)written);
+}
+
 int main() {
     UNITY_BEGIN();
     // Golden vectors (guide section 3).
@@ -441,5 +485,8 @@ int main() {
     RUN_TEST(test_retry_budget_and_backoff);
     RUN_TEST(test_retry_now_from_retryable_err);
     RUN_TEST(test_deferred_resend_schedule);
+    // Request-cap split (32 KB requests, 4 KB responses).
+    RUN_TEST(test_max_request_bytes_for_mtu);
+    RUN_TEST(test_large_request_frame_layout);
     return UNITY_END();
 }

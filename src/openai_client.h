@@ -19,8 +19,8 @@ constexpr int kTransportErrorCode = -1;
 constexpr size_t kResponseParseSlack = 4096;
 constexpr size_t kErrorParseSlack = 2048;
 constexpr char kDefaultVisionPrompt[] = "Read the image and answer.";
-// Largest relay message, both directions (frame_codec.h).
-constexpr size_t kMaxRequestBytes = frame::kMaxMessageBytes;
+// Largest relay request message (frame_codec.h request cap).
+constexpr size_t kMaxRequestBytes = frame::kMaxRequestBytes;
 // Fixed cost of wrapping a vision body in the relay envelope: the JSON
 // wrapper (~214 B + API key), the body skeleton (~225 B + model), quote
 // doubling from escaping (~64 B), and safety slack. runRequest's cap check
@@ -40,8 +40,8 @@ struct RequestResult {
     int httpCode = kTransportErrorCode;
     String rawBody = "";
     ble::ErrCode relayErr = ble::ErrCode::kNone;  // relay-side failure code
-    bool tooLong = false;          // response exceeded the 4096 B cap
-    bool requestTooLarge = false;  // envelope exceeded the 4096 B request cap
+    bool tooLong = false;          // response exceeded the 4 KB response cap
+    bool requestTooLarge = false;  // envelope exceeded the request cap
 };
 
 // OpenRouter has no server-side conversation storage, so keep the last
@@ -94,15 +94,23 @@ String buildVisionInstructions() {
     return instructions;
 }
 
-// Largest base64 image (chars) that still fits the 4096 B request cap for
+// Largest base64 image (chars) that still fits the relay request cap for
 // the snap-solve path. Camera::captureBase64Fit re-captures smaller until
-// the image fits this budget.
+// the image fits this budget. The cap is MTU-aware: the 256-fragment
+// ceiling (uint8 fragIndex) binds at low MTU, and a forced MTU-23 link
+// shrinks the budget to 4352 bytes, stepping the ladder down gracefully.
+// While disconnected the preferred MTU is assumed: the image is captured
+// now and sent once the link is up.
 size_t visionImageBudgetFor(const String &instructions, const String &prompt) {
+    const size_t linkMtu = BleTransport::connected()
+                               ? (size_t)BleTransport::mtu()
+                               : (size_t)ble::kPreferredMtu;
+    const size_t cap = frame::maxRequestBytesForMtu(linkMtu);
     const size_t fixed = kVisionEnvelopeOverhead +
                          Credentials::getAPIKey().length() +
                          Credentials::getModel().length() +
                          instructions.length() + prompt.length();
-    return fixed < kMaxRequestBytes ? kMaxRequestBytes - fixed : 0;
+    return fixed < cap ? cap - fixed : 0;
 }
 
 void addTextMessage(JsonArray messages, const char *role, const String &text) {
@@ -341,8 +349,9 @@ RequestResult runRequest(const String &body, const String &apiKey) {
 }  // namespace
 
 // Base64 budget (chars) for the snap-solve image; pass it to
-// Camera::captureBase64Fit(). The 4096 B relay request cap means a
-// full-size photo cannot go through, so the camera captures smaller.
+// Camera::captureBase64Fit(). The cap is MTU-aware: 32 KB requests on a
+// healthy link let full-size documents through; a forced MTU-23 link
+// shrinks the budget and the camera ladder steps down instead.
 size_t visionImageBudget() {
     return visionImageBudgetFor(buildVisionInstructions(),
                                 String(kDefaultVisionPrompt));

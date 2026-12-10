@@ -554,8 +554,9 @@ void pollConsole() {
 }
 
 void cmdSnapSolve() {
-    // The relay request caps at 4096 bytes, so capture the largest image
-    // that fits the envelope budget (smaller steps down to 96x96).
+    // Capture the largest image that fits the relay envelope budget (the
+    // cap is MTU-aware; the ladder steps down to 96x96 if the link is
+    // forced to a small MTU).
     const size_t budget = OpenAI::visionImageBudget();
     String imageBase64 = Camera::captureBase64Fit(budget);
     if (imageBase64.length() == 0) {

@@ -242,15 +242,17 @@ class InfoCallbacks : public NimBLECharacteristicCallbacks {
         portEXIT_CRITICAL(&g_lock);
 
         // First three fields are the phone-facing handshake: proto must be 1,
-        // fw is logged whole, maxMsg is the assembled-message cap. The rest
-        // are ESP32-side diagnostics.
+        // fw is logged whole, maxMsg is the ESP32-side reassembly cap (RESP
+        // direction), maxReq the request cap (REQ direction, phone-side).
+        // The rest are ESP32-side diagnostics.
         char json[kInfoJsonLen];
         int n = snprintf(json, sizeof(json),
-                         "{\"proto\":%d,\"fw\":\"%s\",\"maxMsg\":%u,"
+                         "{\"proto\":%d,\"fw\":\"%s\",\"maxMsg\":%u,\"maxReq\":%u,"
                          "\"st\":%d,\"sub\":%d,\"mtu\":%u,\"q\":%u,\"heap\":%u}",
                          ble::kProtoVersion,
                          ble::kFwVersion,
                          (unsigned)frame::kMaxMessageBytes,
+                         (unsigned)frame::kMaxRequestBytes,
                          conn ? (sub ? 2 : 1) : 0,
                          sub ? 1 : 0,
                          (unsigned)mtu,

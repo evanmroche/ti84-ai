@@ -11,7 +11,8 @@ namespace photochunk {
 
 // Largest base64 payload per chunk. The envelope wrapper (v, id, method,
 // flags, chunk counters) stays under ~200 bytes, so each message lands
-// below the frame::kMaxMessageBytes cap.
+// below the frame::kMaxRequestBytes cap (PHOTO streams ride the request
+// direction). 3900 keeps the chunk count low at MTU 517 (8 fragments).
 constexpr size_t kChunkBytes = 3900;
 
 // Number of chunks for a base64 string of `total` characters. An empty

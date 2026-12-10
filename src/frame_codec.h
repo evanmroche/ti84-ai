@@ -11,10 +11,14 @@
 //   byte 2     flags      bit0 = LAST fragment of this message
 //   byte 3..   payload    chunk bytes; header + chunk <= MTU - 3
 //
-// msgId is a uint8 that wraps 255 -> 0 and is echoed by the phone. A message
-// caps at kMaxMessageBytes (4096) in BOTH directions. At the default MTU 23
-// the chunk is 17 bytes, so a full 4096-byte message is 241 fragments, under
-// the 256-fragment ceiling.
+// msgId is a uint8 that wraps 255 -> 0 and is echoed by the phone. Caps are
+// asymmetric: responses (phone -> ESP32) reassemble into fixed 4 KB buffers,
+// while requests (ESP32 -> phone) may reach kMaxRequestBytes (32 KB) so
+// full-size snap-solve photos fit. The phone's reassembler is Data-based and
+// the request queue copies into heap vectors, so the larger request cap
+// costs no static RAM. Both directions stay under the 256-fragment ceiling:
+// at the default MTU 23 a message caps at 256 x 17 = 4352 bytes, and the
+// send-side budget uses maxRequestBytesForMtu().
 //
 // Retries reuse the same JSON id but get a FRESH msgId (the phone may still
 // owe a response tagged with the old msgId, e.g. a late deferred reply). The
@@ -28,8 +32,9 @@ namespace frame {
 
 constexpr size_t kHeaderLen = 3;
 constexpr uint8_t kFlagLast = 0x01;
-constexpr size_t kMaxMessageBytes = 4096;  // assembled-message cap, both ways
-constexpr size_t kMaxFragments = 256;      // fragIndex is uint8; wraps at 256
+constexpr size_t kMaxMessageBytes = 4096;   // response cap; sizes the reassembly buffers
+constexpr size_t kMaxRequestBytes = 32768;  // request cap (ESP32 -> phone)
+constexpr size_t kMaxFragments = 256;       // fragIndex is uint8; wraps at 256
 constexpr unsigned long kPartialTimeoutMs = 5000;  // stale-partial discard age
 constexpr size_t kMaxPartials = 2;         // partials keyed by msgId
 
@@ -40,6 +45,15 @@ constexpr size_t kMaxPartials = 2;         // partials keyed by msgId
 inline size_t maxChunkForMtu(size_t mtu) {
     if (mtu <= kHeaderLen + 3) return 0;
     return mtu - 3 - kHeaderLen;
+}
+
+// Largest request that fits one message at this MTU: the kMaxRequestBytes
+// cap or the 256-fragment ceiling, whichever is smaller. At MTU 23 that is
+// 256 x 17 = 4352 bytes, so a forced low-MTU link degrades gracefully to
+// small images instead of failing to frame.
+inline size_t maxRequestBytesForMtu(size_t mtu) {
+    const size_t byFragments = kMaxFragments * maxChunkForMtu(mtu);
+    return byFragments < kMaxRequestBytes ? byFragments : kMaxRequestBytes;
 }
 
 inline size_t encodeHeader(uint8_t *out, size_t outCap, uint8_t msgId, uint8_t fragIndex, bool last) {
