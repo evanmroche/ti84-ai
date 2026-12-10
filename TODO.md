@@ -50,6 +50,57 @@ tests.
    (RelayOverrides). The ESP32's NVS values stay as the fallback and
    the serial-console path.
 
+## Photo sharpness plan (small text)
+
+Diagnosis. The model never sees more than ~2.5 KB of base64 today: the
+4096 B request cap forces the capture ladder down to QQVGA (160x120) or
+96x96. Small text dies at that size. Two suspects: resolution (bytes)
+and focus. The board has the fixed-focus camera module (no AF motor,
+confirmed). A fixed-focus M12 lens is typically glued near 1 m to
+infinity, so paper held at 20-40 cm can be soft regardless of bytes.
+
+Methods compared:
+
+| Method | Gain | Cost | Verdict |
+|---|---|---|---|
+| A. Split caps: request 32 KB, response 4 KB | 160x120 -> SVGA/VGA (4-5x linear) | Codec constant + budget math + ladder + tests, both repos | **Do first** |
+| B. Chunked image reference (PHOTO-style stream + request references the id) | Unlimited; one capture serves model + phone save | New protocol flow, pairing, retry semantics | Stretch; only if A still binds |
+| C. Ladder/quality tuning inside 4096 B | <= 1 step (~160x120) | Minutes | Superseded by A |
+| D. Optics: AF OV5640 module swap, focus-distance test, exposure tuning | Fixes blur if focus is the culprit | ~$10 module + AF trigger code, or free (discipline) | Measure first |
+| E. Model swap (OCR strength) via the app's model override | Real accuracy delta on the same pixels | Zero code (override shipped) | A/B test |
+| F. Crop/ROI zoom | Doubles effective res on dense text | Detection or phone UI | Stretch |
+
+Key facts behind A: the 256-fragment ceiling (uint8 fragIndex) caps a
+message at 256 x (MTU-6) bytes; at MTU 517 that is ~130 KB, at 185 ~45
+KB, at 23 ~4.3 KB. So the request cap rises to 32 KB and the send
+budget becomes min(cap, 256 x chunk(MTU)) - overhead; MTU 23 degrades
+gracefully to today's behavior. The ESP32's fixed buffers all serve the
+RESPONSE direction (4 KB), so splitting the caps costs zero BSS: the
+phone's reassembler is Data-based and the request queue copies into
+heap vectors. Only transient heap churn rises (~3 x 32 KB during
+snap-solve against ~258 KB free).
+
+Phases:
+
+1. A (the cap split + ladder): frame_codec kMaxRequestBytes knob
+   (default 32768), MTU-aware vision budget, ladder SVGA q10 -> VGA q10
+   -> QVGA q12 -> QQVGA q12 -> 96x96, native + app tests, docs. The
+   PHOTO path and its knobs stay as they are.
+2. D (measure, and likely the real culprit): log the sensor PID at
+   camera init (OV2640/OV3660/OV5640 tells us the module), capture test
+   pages at 20/40/60/100 cm, and check sharpness in the phone's saved
+   copies (the PHOTO path already saves every capture). Fixed focus has
+   one sweet spot. If the page sits outside it, the options in order of
+   cost: hold at the sweet spot, a +diopter macro lens on the M12
+   barrel (~$5), or the AF OV5640 module (~$10, same ribbon connector)
+   plus a one-shot AF trigger before capture.
+3. E (free): A/B the same photo across models via Settings > Model
+   (deepseek-v4.1-flash is the default; OpenRouter's Nov 2026 OCR scan
+   ranks claude-sonnet-5.5, gemini-3.8-flash and mistral-ocr above it).
+   Tune AE for bright paper if pages come out dark.
+4. B/F (stretch): chunked image reference for unlimited size, and a
+   phone-side crop if dense text still fails at SVGA.
+
 ## Open board items
 
 1. Reflash the keeper board (it was unplugged at the end of the pass):
