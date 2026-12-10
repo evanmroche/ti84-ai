@@ -350,6 +350,12 @@ void pump() {
     // maxChunkForMtu already excludes the 3-byte header and the ATT overhead.
     const size_t payloadChunk = frame::maxChunkForMtu(mtu);
     if (payloadChunk == 0) return;
+    // The head message must fit the 256-fragment ceiling at this MTU, or
+    // fragIndex wraps and the phone never completes it. send() refused
+    // anything wider at queue time, so this only fires when the MTU dropped
+    // mid-connection. Hold the head until the MTU allows it (a reconnect
+    // renegotiates and unblocks the stream).
+    if (entry.payload.size() > frame::kMaxFragments * payloadChunk) return;
 
     bool sentAny = false;
     for (uint8_t i = 0; i < kFramesPerPump; i++) {

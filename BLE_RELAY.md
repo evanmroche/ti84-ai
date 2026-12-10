@@ -69,9 +69,11 @@ Rules:
   replaces any partial for that msgId. A duplicate (lower index) is
   ignored. A gap discards the partial - later fragments are ignored
   until a new fragment 0. A fragment > 0 with no partial is discarded.
-  A partial older than 5 s is discarded. Overflow (over the direction's
-  cap: 32768 for REQ on the phone, 4096 for RESP on the ESP32) discards
-  the partial and ignores the rest.
+  A partial whose last fragment arrived more than 5 s ago is discarded
+  (a per-fragment clock: a steady stream never times out, however long
+  it runs). Overflow (over the direction's cap: 32768 for REQ on the
+  phone, 4096 for RESP on the ESP32) discards the partial and ignores
+  the rest.
 
 Golden vectors (from the app guide):
 

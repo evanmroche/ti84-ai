@@ -5,10 +5,14 @@ removed the WiFi AP and web UI; provisioning runs over the serial
 console. The app overrides key/model per request and saves every
 snap-solve photo to the phone. The cap-split pass (this one) raised the
 request cap to 32 KB (MTU-aware), rewrote the vision ladder to land on
-SVGA/VGA, and logs the camera sensor PID. Firmware: all three build
-environments pass, native tests 25 of 25. App: builds, tests 27 of 27
-(iPhone 17 Pro simulator). All of it is untested on the board: the
-board was unplugged. Flash and run the checks below.
+SVGA/VGA, and logs the camera sensor PID. The review pass hardened the
+framing: send() refuses anything the live MTU cannot frame, pump() holds
+an unframeable head instead of wrapping fragIndex, and the phone
+reassembler's 5 s clock is per fragment (a steady stream no longer times
+out mid-message). Firmware: all three build environments pass, native
+tests 25 of 25. App: builds, tests 28 of 28 (iPhone 17 Pro simulator).
+All of it is untested on the board: the board was unplugged. Flash and
+run the checks below.
 
 Board: the calculator's ESP32 is the keeper. It has PSRAM and queues
 preset 2 (size 13, q=6). The "missing PSRAM" log came from a different

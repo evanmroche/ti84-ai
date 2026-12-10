@@ -146,13 +146,19 @@ String newId() {
 
 // Queue a request payload and start the send/retry state machine. The caller
 // built the envelope around `id` (from newId()). The transport copies the
-// payload. Envelopes over the request cap (frame::kMaxRequestBytes) are
-// refused locally, never sent.
+// payload. Envelopes the live link cannot frame are refused locally, never
+// sent: one message caps at 256 x (MTU - 6) bytes (fragIndex is uint8), and
+// 32768 bytes overall. While disconnected the preferred MTU is assumed; the
+// link negotiates it on connect.
 SendResult send(const String &id, const uint8_t *payload, size_t len) {
     if (g_machine.phase != relaypolicy::Phase::Idle) return SendResult::kBusy;
-    if (len > frame::kMaxRequestBytes) {
-        Serial.printf("[relay] id=%s request too large: %u bytes\n",
-                      id.c_str(), (unsigned)len);
+    const size_t linkMtu = BleTransport::connected()
+                               ? (size_t)BleTransport::mtu()
+                               : (size_t)ble::kPreferredMtu;
+    const size_t cap = frame::maxRequestBytesForMtu(linkMtu);
+    if (len > cap) {
+        Serial.printf("[relay] id=%s request too large: %u bytes (cap %u at mtu %u)\n",
+                      id.c_str(), (unsigned)len, (unsigned)cap, (unsigned)linkMtu);
         return SendResult::kTooLarge;
     }
     const uint8_t msgId = BleTransport::nextMsgId();
