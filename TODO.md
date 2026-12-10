@@ -1,71 +1,71 @@
 # Next Steps
 
-Working notes. Status: conformance pass cd61a21, then the battery pass on
-top of it. All three build environments pass. Native tests: 21 of 21.
+Working notes. Status: portal pass f02818b (fw 1.2.0). No WiFi AP and no
+web UI. Provisioning runs over the serial console. All three build
+environments pass. Native tests: 21 of 21. B tests from the Mac: 12 of
+12. C tests on the real app: openrouter.ai is allowlisted, the text
+prompt answered, RTC synced (rtt 141 ms), MTU 517, and the
+disconnect/reconnect cycle stayed clean.
 
-## C tests with the real app
+Board: the calculator's ESP32 is the keeper. It has PSRAM and queues
+preset 2 (size 13, q=6). The "missing PSRAM" log came from a different
+board, so the variant question is resolved. NVS carried the API key
+(apikey_len=73) and camprof=2 (Sharp UXGA) from the old board.
 
-The phone app is installed and holds the BLE link. Finish the run:
+## Done this pass
 
-1. Set the OpenRouter API key. The board NVS is empty: `nvs_open` reports
-   NOT_FOUND and `apikey_len=0`. Open the S9 Hotspot portal
-   (http://192.168.4.1) and save the key, or use CONFIG on the
-   calculator. Until then, prompts answer "No API key configured" and
-   the WiFi AP stays up, which costs battery.
-2. Add `openrouter.ai` to the phone allowlist. The list starts empty.
-   Add `httpbin.org` too, for the guide's C tests.
-3. Read the INFO characteristic. Confirm `proto` = 1 and `fw` = "1.1.0".
-   Note the negotiated MTU. It reached 517 on the last connect.
-4. On the calculator, run `prgmTIAI`. Unlock with 69420. Run `Send({1})`.
-   Expect "CONNECTED".
-5. Send a text prompt. Expect an answer. The serial log shows
-   `[relay] sending`, `[time] RTC set`, and `[relay] done err=null`.
-6. If OpenRouter is slow, watch the deferred path. The ESP32 resends the
-   same id every 30 s with a fresh msgId.
-7. Run snap-solve. Watch the `Vision step` lines. The envelope stays
-   at or below 4096 bytes.
-8. Disconnect the phone mid-test. Reconnect it. Confirm the fast
-   advertising window and a clean reconnect.
+1. Serial console provisioning: key, model, camprof, recap, status,
+   help. Values apply immediately, no reboot.
+2. The calculator SETTINGS > CONFIGURE item is gone. program_data.h is
+   regenerated. Reinstall with Send({1}).
+3. B tests via tools/ble_central_test.py on the Mac: INFO handshake
+   (proto=1, fw=1.2.0, maxMsg=4096), negotiated MTU 515 (the ESP32 side
+   reports 517), RESP characteristic present, subscribe gives sub=1 and
+   st=2, and advertising restarts at once after a disconnect. Forcing
+   MTU 23 needs a central that can pin it. The native tests cover the
+   MTU-23 codec rules.
+4. C tests: Send({1}) reinstall, unlock 69420, CONNECT links at
+   mtu=517, a mid-test disconnect reconnects clean, and the prompt
+   relayed (env=2174 B). The first attempt answered err=not_allowed
+   until openrouter.ai was allowlisted. The retry answered. [time] RTC
+   set, rtt 141 ms.
+5. Heartbeat drift question resolved: beats stamp on time. Late
+   arrivals are USB CDC delivery batching, where two beats flush
+   together. A one-off 1 s phase shift follows a blocked loop. Both
+   effects are harmless.
 
-## B tests with a test central
+## App-side asks (waiting on a copy of the iOS app)
 
-Use nRF Connect or a Python `bleak` script on the Mac:
+1. Change provider/model and API key from the app. Two options. The app
+   pushes key/model to the ESP32 over BLE, and the ESP32 keeps NVS as
+   the source of truth. Or the app injects the Authorization header and
+   the model per request, and the ESP32 envelope drops them. Decide
+   with the app source in hand.
+2. Save every photo on the phone. The relayed image is the downscaled
+   snap-solve capture: at most about 2.5 KB of base64 to fit the
+   4096 B request cap. Saving it gives a thumbnail. Full-resolution
+   photos need a chunked photo message. The queue already streams
+   multiple messages.
 
-1. Confirm the INFO handshake and the negotiated MTU.
-2. Force MTU 23 if the central allows it. Confirm frames still reassemble.
-3. Confirm advertising restarts at once after a disconnect.
-4. Compare over-the-air bytes with the golden vectors in BLE_RELAY.md.
+## Open board items
 
-## Battery validation
-
-The battery pass does four things. The CPU runs at 80 MHz. Light sleep is
-implemented but disabled (the board resets ~6 s in; likely the ESP32-S3
-light-sleep entry hang, esp-idf#19355). The camera deinits after 60 s
-idle. Advertising stops 5 min after an unlink. The boot portal now starts
-only when the API key is missing. Verify on the board:
-
-1. Measure idle current with a power analyzer. Target with light sleep
-   off: well under the ~30-40 mA awake figure, since the CPU is at
-   80 MHz and the WiFi AP stays down once the key is set.
-2. Read the boot line "Reset reason". With light sleep on it should say
-   4 or 5 (WDT), which confirms the entry-hang diagnosis.
-3. Leave the link idle 30+ minutes. The heartbeat must stay `ble=2`.
-4. Run a text prompt and snap-solve. Confirm both finish inside the
-   relay deadline at 80 MHz.
-5. Fill the power and latency table in BLE_RELAY.md.
-6. Optional: solder a 2x 200k divider from BAT+ to A0. Then add battery
-   voltage to the heartbeat. The board has no battery ADC pin.
+1. Confirm snap-solve end to end (TAKE PHOTO). Watch the Vision step
+   lines and keep the envelope at or below 4096 B. The last capture
+   window ended before the photo test. Rerun it.
+2. Measure idle current with a power analyzer. Light sleep is off, the
+   CPU runs at 80 MHz, and the AP is gone. The idle floor should sit
+   well under the ~30-40 mA awake figure.
+3. Leave the link idle 30+ minutes. The heartbeat must stay ble=2. The
+   keeper board held on-time beats for ~12 min of uptime. Rerun for 30+.
+4. Fill the power and latency table in BLE_RELAY.md. One data point
+   exists: rtt 141 ms for a small text request.
+5. Optional: solder a 2x 200k divider from BAT+ to A0. Then add battery
+   voltage to the heartbeat.
 
 ## Open questions
 
-- Board variant. This boot detects PSRAM and queues the SXGA camera
-  preset. An earlier build logged "missing PSRAM". Two boards exist, so
-  the logs may come from different boards. Confirm which board is the
-  keeper. It changes camera quality and heap headroom.
-- Device name. Keep "TI84-AI" or rename to "ESP32 Relay"? The picker
-  matches on the service UUID. The name is cosmetic.
-- Heartbeat drift. About one heartbeat in ten prints 11 s late instead of
-  10 s. Likely the app's INFO polling. Harmless, but confirm.
+- Device name. Keep "TI84-AI" or rename? The picker matches on the
+  service UUID. The name is cosmetic.
 - Relay speed at 80 MHz. Measure a 4 KB request round trip. Compare
   against 240 MHz if it feels slow.
 
@@ -73,12 +73,8 @@ only when the API key is missing. Verify on the board:
 
 - Retry light sleep on a newer arduino core. The S3 entry/exit hang is
   tracked in esp-idf#19355. The reset-reason boot line confirms it.
-- Tune `kLightSleepWakeMs` (20 ms) once light sleep works. Longer wakes
-  save more current but slow the calculator poll loop.
-- Deep sleep for long calculator-off stretches. It needs a wake source.
-  D0-D5 are RTC GPIOs.
-- Raise the idle connection slave latency if iOS accepts it. That cuts
-  radio wakes while the link idles.
-- Revisit camera profiles if PSRAM is confirmed present.
-- `Send({1})` to reinstall `prgmTIAI` is optional. program_data.h did not
-  change.
+- Tune kLightSleepWakeMs (20 ms) once light sleep works.
+- Deep sleep for long calculator-off stretches. D0-D5 are RTC GPIOs.
+- Raise the idle connection slave latency if iOS accepts it.
+- Add a photo message so full-res photos reach the phone (see the
+  app-side asks).
