@@ -23,6 +23,13 @@
 #define CAM_PROFILE_HIGH      2
 #define CAM_PROFILE_DEFAULT   CAM_PROFILE_BALANCED
 
+// Phone photo copy (PHOTO message path). The model's snap-solve image is
+// downscaled to fit the 4096 B relay cap; the saved photo uses this preset
+// instead. SVGA q10 lands near 60-90 KB of JPEG: about 20-30 chunked
+// messages, a second or two of BLE after the answer.
+#define PHOTO_FRAMESIZE      FRAMESIZE_SVGA
+#define PHOTO_JPEG_QUALITY   10
+
 // OpenRouter (OpenAI-compatible chat completions API)
 #define OPENAI_HOST   "openrouter.ai"
 #define OPENAI_PATH   "/api/v1/chat/completions"

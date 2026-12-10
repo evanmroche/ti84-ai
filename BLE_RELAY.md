@@ -8,8 +8,8 @@ events only. No polling. No bonding. No encryption in v1.
 Firmware modules: `ble_protocol.h` (constants), `frame_codec.h` (wire
 format), `relay_id.h` (id generator), `relay_policy.h` (retry/deferred
 state machine), `ble_transport.h` (GATT server), `relay_client.h`
-(request client), `power_manager.h` (power policy), `time_sync.h`
-(RTC sync).
+(request client), `photo_sender.h` (chunked photo stream),
+`power_manager.h` (power policy), `time_sync.h` (RTC sync).
 
 ## GATT layout
 
@@ -156,6 +156,38 @@ A duplicate id arriving while the phone still runs the first copy is
 ignored by the phone (it sends nothing), so deferred resends are cheap
 no-ops until the final result is ready.
 
+### Photo message (REQ notify, method PHOTO)
+
+After a snap-solve answers, the ESP32 streams a full-resolution copy of
+the photo to the phone. The model's image is downscaled to fit the
+request cap; the saved copy is not. Each chunk is its own frame message
+wrapped in a PHOTO envelope:
+
+```json
+{"v":1,"id":"<id>","method":"PHOTO","url":"","body":"<base64 chunk>",
+ "b64":true,"chunk":0,"chunks":27,"timeoutMs":7000}
+```
+
+- One chunk is one frame message: 3900 base64 chars, a msgId from the
+  shared transport counter. Reassembly and the 4096 B cap apply per
+  chunk, never across chunks.
+- The id is one fresh relay id for the whole photo. The phone
+  accumulates chunks by id, saves the decoded JPEG to the photo library
+  when the last chunk lands, and answers once with that id (err null,
+  status 200). Intermediate chunks get no answer.
+- The ESP32 ignores the photo answer: the relay is idle and the id is
+  unknown to the request client. Chunks are fire-and-forget; the queue
+  and notify back-pressure pace the stream. A lost chunk means the
+  phone answers `bad_request` instead of saving.
+- Queue etiquette: at most kQueueLimit-1 photo entries are ever queued,
+  so a relay request always has a free slot. `headSent()` ignores photo
+  heads, so a request queued behind chunks starts its deadline only
+  when its own frames went out.
+- The photo preset is a compile-time knob: `PHOTO_FRAMESIZE` /
+  `PHOTO_JPEG_QUALITY` in config.h. The default (SVGA q10) lands near
+  60-90 KB of JPEG: about 20-30 chunks, a second or two of BLE after
+  the answer.
+
 ## Timing and retry policy
 
 Constants live in `ble_protocol.h`; the state machine lives in
@@ -254,7 +286,7 @@ BAT+ to A0 for voltage telemetry.
 Read the INFO characteristic for the handshake and diagnostics:
 
 ```json
-{"proto":1,"fw":"1.2.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
+{"proto":1,"fw":"1.3.0","maxMsg":4096,"st":2,"sub":1,"mtu":185,"q":0,"heap":300000}
 ```
 
 - `proto`: protocol version. The phone warns if it is not 1.
@@ -297,6 +329,9 @@ Read the INFO characteristic for the handshake and diagnostics:
 - Snap-solve captures within the vision budget (see above) and queues a
   request even when the link is down. The retry and timeout logic covers
   the gap.
+- After the snap-solve answer, the ESP32 also streams the full-resolution
+  photo copy to the app as PHOTO messages (see above); the phone saves
+  it to the photo library.
 
 Serial log markers: `[ble] connected`, `[ble] mtu=`, `[relay] sending`,
 `[relay] done`, `[relay] deferred`, `[relay] resend`, `[relay] retry`,

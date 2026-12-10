@@ -53,19 +53,12 @@ namespace {
 relaypolicy::Machine g_machine;
 String g_currentId;          // id of the in-flight request
 uint8_t g_currentMsgId = 0;  // frame msgId of the in-flight request
-uint8_t g_nextMsgId = 1;     // frame msgId counter; wraps 255 -> 0
 bool g_rttArmed = false;     // true until the last request fragment went out
 unsigned long g_sentMs = 0;  // last request fragment send time (RTT clock)
 
 // Reassembled responses are copied here before parsing. Loop task only, so
 // no lock is needed; keeps the 4 KB buffer off the task stack.
 uint8_t g_respBuf[frame::kMaxMessageBytes];
-
-uint8_t nextMsgId() {
-    const uint8_t id = g_nextMsgId;
-    g_nextMsgId = uint8_t(id + 1);  // wraps 255 -> 0
-    return id;
-}
 
 struct Envelope {
     bool valid = false;
@@ -161,7 +154,7 @@ SendResult send(const String &id, const uint8_t *payload, size_t len) {
                       id.c_str(), (unsigned)len);
         return SendResult::kTooLarge;
     }
-    const uint8_t msgId = nextMsgId();
+    const uint8_t msgId = BleTransport::nextMsgId();
     if (!BleTransport::enqueue(msgId, payload, len)) return SendResult::kBusy;
     g_currentId = id;
     g_currentMsgId = msgId;
@@ -284,7 +277,7 @@ Result poll() {
     switch (g_machine.poll(now)) {
         case relaypolicy::Action::Retry:
         case relaypolicy::Action::ResendDeferred: {
-            const uint8_t newMsgId = nextMsgId();
+            const uint8_t newMsgId = BleTransport::nextMsgId();
             if (!BleTransport::restartHead(newMsgId)) {
                 g_machine.finish();  // queue entry vanished; abandon silently
                 break;

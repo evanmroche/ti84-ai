@@ -60,7 +60,7 @@ static const char kInfoUuid[]    = "7D0F0CCA-EF5C-4C18-B88E-14DA94063ABB";
 
 // INFO handshake values the phone reads.
 constexpr int kProtoVersion = 1;
-static const char kFwVersion[] = "1.2.0";
+static const char kFwVersion[] = "1.3.0";
 
 // err values. errName() is the wire string; errParse() maps it back.
 enum class ErrCode : uint8_t {

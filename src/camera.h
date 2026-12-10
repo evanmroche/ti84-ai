@@ -246,6 +246,26 @@ String captureBase64Fit(size_t maxB64Bytes) {
     return result;
 }
 
+// One capture at an explicit sensor size and quality, base64-encoded, then
+// the configured preset is restored. Used for the phone's full-resolution
+// photo copy, which does not follow the model's downscaled budget. Returns
+// "" on failure. The capture counts as camera activity for the idle sleep.
+String captureBase64At(framesize_t size, int quality) {
+    if (!initialized && !init()) return "";
+
+    sensor_t *s = esp_camera_sensor_get();
+    if (s) {
+        s->set_framesize(s, size);
+        s->set_quality(s, quality);
+    }
+    String b64 = captureBase64();
+    if (s) {
+        s->set_framesize(s, configuredFrameSize);
+        s->set_quality(s, configuredJpegQuality);
+    }
+    return b64;
+}
+
 // Sleep the camera: full deinit. Frees the frame buffers and stops XCLK.
 // Loop task only.
 void sleep() {

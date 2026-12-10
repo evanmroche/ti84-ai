@@ -7,6 +7,8 @@ Custom firmware for a modded TI-84 Plus with an internal Seeed Studio XIAO ESP32
 - Send typed prompts to a vision-capable model from the calculator, relayed over BLE by the iPhone app
 - Reply to continue a conversation with context from previous messages
 - Take a photo and have it solved automatically
+- Every snap-solve photo also saves to the iPhone's photo library at full resolution
+- Change the API key and model from the app; the phone's values override the ESP32's stored ones
 - BLE relay with retries, deferred resends, and RTC sync from the phone's clock
 - USB serial console for provisioning: API key, model, camera quality, photo recap
 - Three camera quality profiles: Fast (VGA), Balanced (SXGA), Sharp (UXGA)

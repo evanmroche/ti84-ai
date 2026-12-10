@@ -8,6 +8,7 @@
 #include "config.h"
 #include "credentials.h"
 #include "openai_client.h"
+#include "photo_sender.h"
 #include "program_data.h"
 #include "relay_client.h"
 
@@ -565,6 +566,18 @@ void cmdSnapSolve() {
     Serial.println("Sending to OpenAI vision...");
     setResponse(OpenAI::solveImage(imageBase64));
     queueCurrentWindow();
+
+    // Full-resolution copy for the phone: the relayed image is downscaled
+    // to fit the request cap, so capture at the photo preset and stream it
+    // to the app in chunks. The answer is already on the calculator screen;
+    // the photo transfer follows in loop().
+    const String photoB64 =
+        Camera::captureBase64At(PHOTO_FRAMESIZE, PHOTO_JPEG_QUALITY);
+    if (photoB64.length() > 0) {
+        PhotoSender::start(photoB64);
+    } else {
+        Serial.println("[photo] capture failed; skipping phone copy");
+    }
 }
 
 void cmdScrollDown() {
@@ -781,6 +794,9 @@ void loop() {
     // Keep the transport pumping outside blocking calls: advertising policy,
     // connection params, and the request queue.
     BleTransport::poll();
+    // Drop completed PHOTO chunk heads and queue the next ones. Runs before
+    // the relay poll so queue ownership stays unambiguous.
+    PhotoSender::poll();
     if (RelayClient::busy()) {
         // A request is in flight outside OpenAI::runRequest; drive it so it
         // can finish, resend while deferred, or time out. The RTC syncs from

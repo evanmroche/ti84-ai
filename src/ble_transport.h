@@ -46,6 +46,7 @@ struct QueueEntry {
     size_t offset = 0;     // bytes already notified
     uint8_t nextFrag = 0;  // fragIndex of the next frame to send
     bool sentDone = false; // every byte has been notified
+    bool isPhoto = false;  // PHOTO chunk entry: PhotoSender owns the drop
 };
 
 struct RespSlot {
@@ -79,6 +80,10 @@ unsigned long g_advStopMs = 0;    // advertising ends here if still unlinked
 
 // Request queue. Owned by the loop task (enqueue/pump/dropHead/restartHead).
 std::vector<QueueEntry> g_queue;
+
+// Frame msgId counter; wraps 255 -> 0. Shared by relay requests and photo
+// chunks so no two live messages ever carry the same msgId.
+uint8_t g_nextMsgId = 1;
 
 NimBLEServer *g_server = nullptr;
 NimBLECharacteristic *g_reqChar = nullptr;
@@ -307,12 +312,15 @@ void begin() {
 }
 
 // Queue a request payload for notification. Loop task only. Returns false
-// when the queue is full.
-bool enqueue(uint8_t msgId, const uint8_t *payload, size_t len) {
+// when the queue is full. isPhoto marks PHOTO chunk entries: pump sends
+// them like any entry, but PhotoSender (not RelayClient) drops them.
+bool enqueue(uint8_t msgId, const uint8_t *payload, size_t len,
+             bool isPhoto = false) {
     if (g_queue.size() >= ble::kQueueLimit) return false;
     QueueEntry entry;
     entry.msgId = msgId;
     entry.payload.assign(payload, payload + len);
+    entry.isPhoto = isPhoto;
     g_queue.push_back(std::move(entry));
     return true;
 }
@@ -420,10 +428,34 @@ size_t queueCount() {
     return g_queue.size();
 }
 
-// True when the head entry has been fully notified. Loop task only. The
-// relay client uses this to start the attempt deadline and the RTT clock.
+// True when the head entry has been fully notified AND belongs to a relay
+// request. A completed PHOTO chunk head does not count: the relay client
+// waits for its own entry to reach the front and go out. Loop task only.
 bool headSent() {
-    return !g_queue.empty() && g_queue.front().sentDone;
+    return !g_queue.empty() && g_queue.front().sentDone &&
+           !g_queue.front().isPhoto;
+}
+
+// True when the head queue entry is a PHOTO chunk. Loop task only.
+bool headIsPhoto() {
+    return !g_queue.empty() && g_queue.front().isPhoto;
+}
+
+// True when any queued entry is a PHOTO chunk. Loop task only.
+bool anyPhoto() {
+    for (const QueueEntry &e : g_queue) {
+        if (e.isPhoto) return true;
+    }
+    return false;
+}
+
+// Next frame msgId (wraps 255 -> 0). Shared by requests and photo chunks.
+// Loop task and host-task callbacks; the relay client and PhotoSender are
+// the only callers and both run on the loop task.
+uint8_t nextMsgId() {
+    const uint8_t id = g_nextMsgId;
+    g_nextMsgId = uint8_t(id + 1);  // wraps 255 -> 0
+    return id;
 }
 
 uint8_t headMsgId() {
